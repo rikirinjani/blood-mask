@@ -805,3 +805,7 @@ the 2,561,778,416 B default; old estimate
 machine and may need a raised `--disk-budget` -- the
 estimate is a heuristic, not a bound, and live
 checkpoints refuse closed past it.
+
+## License
+
+MIT — see LICENSE.
