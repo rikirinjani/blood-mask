@@ -1,0 +1,506 @@
+namespace mask
+
+// ---------- tests ----------
+
+fn parse_str(s: str) -> (bool, Vec<u64>) {
+    let (ok, _pos, _err, stats, _out) = roundtrip(std.bytes.of_str(s))
+    (ok, stats)
+}
+
+test "roundtrip escapes and semicolons in strings" {
+    let (ok, stats) = parse_str(
+        "INSERT INTO `t` VALUES (1,'a;\\'b','c''d','e\\\\f','-- /* x');\n")
+    assert ok
+    assert stats[S_ROWS] == 1 && stats[S_VALUES] == 5
+    assert stats[S_STRINGS] == 4 && stats[S_BODY_LITS] == 0
+}
+
+test "insert widths and literal-only values" {
+    let (ok1, _s1) = parse_str("INSERT INTO t (a,b) VALUES (1,2),(3,4);")
+    assert ok1
+    let (ok2, _s2) = parse_str("INSERT INTO t (a,b) VALUES (1,2),(3);")
+    assert !ok2
+    let (ok3, _s3) = parse_str("INSERT INTO t VALUES (NOW());")
+    assert !ok3
+    let (ok4, _s4) = parse_str("INSERT INTO t SELECT * FROM u;")
+    assert !ok4
+    let (ok5, s5) = parse_str(
+        "REPLACE INTO t VALUES (1,'x') ON DUPLICATE KEY UPDATE a=VALUES(a),b='y';")
+    assert ok5 && s5[S_VALUES] == 3 && s5[S_STRINGS_IN_VALUES] == 2
+}
+
+test "closed by default: unknown statements refused" {
+    let (ok1, _s1) = parse_str("GRANT SELECT ON t TO 'u'@'h';")
+    assert !ok1
+    let (ok2, _s2) = parse_str("INSERT INTO t VALUES ('unterminated);")
+    assert !ok2
+    let (ok3, _s3) = parse_str("CREATE TABLE t (a int)")
+    assert !ok3
+    let (ok4, _s4) = parse_str("/*!99999 GRANT SELECT ON t TO 'u' */;")
+    assert !ok4
+    let (ok5, _s5) = parse_str("SET sql_mode='NO_BACKSLASH_ESCAPES';")
+    assert !ok5
+    let (ok6, _s6) = parse_str("")
+    assert ok6
+    let (ok7, _s7) = parse_str("-- only a comment\n# another\n")
+    assert ok7
+}
+
+test "delimiter trigger and conditional comments" {
+    let sql = "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE */;\n"
+    sql.push("DELIMITER //\n")
+    sql.push("CREATE TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW BEGIN ")
+    sql.push("SET NEW.a = 'x;y'; END//\n")
+    sql.push("DELIMITER ;\n")
+    sql.push("INSERT INTO t VALUES (1);\n")
+    let (ok, stats) = parse_str(sql)
+    assert ok
+    assert stats[S_BODY_LITS] == 1
+    assert stats[S_ROWS] == 1
+}
+
+test "create table columns and literal accounting" {
+    let sql = "CREATE TABLE `users` (\n"
+    sql.push("  `id` int NOT NULL AUTO_INCREMENT,\n")
+    sql.push("  `email` varchar(255) DEFAULT 'none@example.invalid',\n")
+    sql.push("  `role` enum('admin','user') DEFAULT 'user',\n")
+    sql.push("  PRIMARY KEY (`id`),\n")
+    sql.push("  KEY `idx_email` (`email`)\n")
+    sql.push(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n")
+    sql.push("INSERT INTO `users` VALUES (1,'a@example.invalid','admin');\n")
+    let (ok, stats) = parse_str(sql)
+    assert ok
+    assert stats[S_TABLES] == 1 && stats[S_COLS] == 3
+    // 4 DDL literals (2 defaults + 2 enum) + 2 insert strings
+    assert stats[S_STRINGS] == 6
+    assert stats[S_STRINGS_IN_VALUES] == 2
+    assert stats[S_BODY_LITS] == 4
+}
+
+test "chunked lexer: every split point, tricky corpus" {
+    let sql = "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;\n"
+    sql.push("USE `db.x`;\n")
+    sql.push("CREATE TABLE `t``x` (`a` varchar(9), `b` blob);\n")
+    sql.push("INSERT INTO `t``x` VALUES ('it\\'s ''q'' -- /* ;',_utf8mb4'caf'),")
+    sql.push("(-1.5e+10,X'00FF'),(0xDEAD,B'010101'),(.5,'end$$$$');\n")
+    sql.push("-- comment with 'quote' ;\n")
+    sql.push("INSERT INTO `t``x` VALUES (1,'a$$b'),(2,'x');")
+    let data = std.bytes.of_str(sql)
+    let k0: Vec<u64> = []
+    let s0: Vec<u64> = []
+    let e0: Vec<u64> = []
+    let (ok0, _p0, _e0) = lex(data, mut k0, mut s0, mut e0)
+    assert ok0
+    for split in 0..data.len() + 1 {
+        let k1: Vec<u64> = []
+        let s1: Vec<u64> = []
+        let e1: Vec<u64> = []
+        let (ok1, _p1, _e1) = lex_chunked(data, 2, split,
+                                           mut k1, mut s1, mut e1)
+        assert ok1
+        assert k1.len() == k0.len()
+        for t in 0..k0.len() {
+            assert k1[t] == k0[t] && s1[t] == s0[t] && e1[t] == e0[t]
+        }
+    }
+    for chunk in 1..9 {
+        let k2: Vec<u64> = []
+        let s2: Vec<u64> = []
+        let e2: Vec<u64> = []
+        let (ok2, _p2, _e2) = lex_chunked(data, 1, chunk,
+                                           mut k2, mut s2, mut e2)
+        assert ok2 && k2.len() == k0.len()
+    }
+}
+
+test "value decoding: escapes, doubled quotes, hex, binary" {
+    let (ok1, b1) = decode_string_token(
+        std.bytes.of_str("'a\\'b\\\\c\\n\\0\\Z\\%\\_''d'"), 0, 21)
+    assert ok1
+    assert hex_of(b1) == "6127625c630a001a5c255c5f2764"
+    let (ok2, b2) = decode_string_token(std.bytes.of_str("X'00FF10'"), 0, 9)
+    assert ok2 && hex_of(b2) == "00ff10"
+    let (ok3, b3) = decode_string_token(std.bytes.of_str("B'010101'"), 0, 9)
+    assert ok3 && hex_of(b3) == "15"
+    let (ok4, b4) = decode_string_token(
+        std.bytes.of_str("B'1111111111'"), 0, 13)
+    assert ok4 && hex_of(b4) == "03ff"
+    let (ok5, _b5) = decode_string_token(std.bytes.of_str("X'F'"), 0, 4)
+    assert !ok5
+}
+
+test "hmac-sha256 known vector" {
+    assert hmac_sha256_hex("key", std.bytes.of_str(
+        "The quick brown fox jumps over the lazy dog"))
+        == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+}
+
+test "hmac-sha256 RFC 4231 vectors (Dots seq 813)" {
+    // case 1: key 20 x 0x0b, data "Hi There"
+    let kb: Vec<u8> = []
+    for _i in 0..20 { kb.push(11) }
+    let k1 = (try std.text.from_utf8(kb)).ok() ?? ""
+    assert hmac_sha256_hex(k1, std.bytes.of_str("Hi There"))
+        == "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
+    // case 2: key "Jefe"
+    assert hmac_sha256_hex("Jefe", std.bytes.of_str(
+        "what do ya want for nothing?"))
+        == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    // larger-than-block key (131 bytes; RFC case 6 shape with an
+    // ASCII key, value cross-checked against Python hmac)
+    let kb3: Vec<u8> = []
+    for _i in 0..131 { kb3.push(65) }
+    let k3 = (try std.text.from_utf8(kb3)).ok() ?? ""
+    assert hmac_sha256_hex(k3, std.bytes.of_str(
+        "Test Using Larger Than Block-Size Key - Hash Key First"))
+        == "a693a68b7070e1f15547eec9139b3c3fc5334b39b8e04330175a81c38942d50d"
+}
+
+test "session SQL_MODE: only mysqldump forms" {
+    let (ok1, _s1) = parse_str(
+        "/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;")
+    assert ok1
+    let (ok2, _s2) = parse_str("SET SESSION sql_mode='STRICT_TRANS_TABLES';")
+    assert !ok2
+    let (ok3, _s3) = parse_str(
+        "/*!40101 SET SQL_MODE='ANSI_QUOTES' */;")
+    assert !ok3
+    let (ok4, _s4) = parse_str("SET sql_mode='NO_AUTO_VALUE_ON_ZERO,STRICT_TRANS_TABLES';")
+    assert !ok4
+    let (ok5, _s5) = parse_str("/*!40101 SET SQL_MODE=@OLD_SQL_MODE */;")
+    assert ok5
+}
+
+test "policy: qualified identity, dots and backticks in names" {
+    let (ok1, _e1, pols1) = parse_policy(std.bytes.of_str(
+        "`db.x`.`con.tacts`.`e``mail` mask email\n`db.x`.`con.tacts`.`id` keep\n"))
+    assert ok1 && pols1.len() == 2
+    assert pols1[0].db == "db.x" && pols1[0].table == "con.tacts"
+    assert pols1[0].col == "e`mail" && pols1[0].domain == "email"
+    let (ok2, _e2, _p2) = parse_policy(std.bytes.of_str(
+        "contacts.email mask\n"))
+    assert !ok2
+    let (ok3, _e3, _p3) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` keep\n`d`.`t`.`c` mask\n"))
+    assert !ok3
+}
+
+test "mask pipeline: ci join pseudonyms, missing policy, trigger" {
+    let sql = "USE `synthetic`;\n"
+    sql.push("CREATE TABLE `a` (`id` int, `email` varchar(255) COLLATE utf8mb4_general_ci);\n")
+    sql.push("CREATE TABLE `b` (`id` int, `email` varchar(255) COLLATE utf8mb4_general_ci);\n")
+    sql.push("INSERT INTO `a` VALUES (1,'zed@example.test');\n")
+    sql.push("INSERT INTO `b` VALUES (1,'Zed@Example.test ');\n")
+    let (okp, _ep, pols) = parse_policy(std.bytes.of_str(
+        "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n`synthetic`.`b`.`email` mask email\n"))
+    assert okp
+    let (ok1, _p1, _e1, _st1, out1, _t1) = process(
+        std.bytes.of_str(sql), 0, 0, 3, move pols, "synthetic-key", "")
+    assert ok1
+    assert !contains_ci(out1, std.bytes.of_str("zed@example.test"))
+    // both pseudonyms identical: the masked value occurs twice
+    let needle = std.bytes.of_str("'m-")
+    let count: u64 = 0
+    let i: u64 = 0
+    while i + needle.len() <= out1.len() {
+        let hit = for k in 0..needle.len() {
+            if out1[i + k] != needle[k] { break false }
+        } else { true }
+        if hit { count += 1 }
+        i += 1
+    }
+    assert count == 2
+    // missing disposition for b.email refuses
+    let (okp2, _ep2, pols2) = parse_policy(std.bytes.of_str(
+        "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n"))
+    assert okp2
+    let (ok2, _p2, _e2, _st2, _o2, _t2) = process(
+        std.bytes.of_str(sql), 0, 0, 3, move pols2, "synthetic-key", "")
+    assert !ok2
+    // trigger refuses in mask mode even with complete policy
+    let sql3 = sql.clone()
+    sql3.push("DELIMITER //\nCREATE TRIGGER `trg` BEFORE INSERT ON `a` FOR EACH ROW BEGIN SET NEW.email='x@example.test'; END//\nDELIMITER ;\n")
+    let (okp3, _ep3, pols3) = parse_policy(std.bytes.of_str(
+        "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n`synthetic`.`b`.`email` mask email\n"))
+    assert okp3
+    let (ok3, _p3, _e3, _st3, _o3, _t3) = process(
+        std.bytes.of_str(sql3), 0, 0, 3, move pols3, "synthetic-key", "")
+    assert !ok3
+}
+
+test "aho-corasick leak search" {
+    let needles: Vec<Vec<u8>> = [std.bytes.of_str("zed@example.test"),
+                                 std.bytes.of_str("bc"),
+                                 std.bytes.of_str("abcd")]
+    assert contains_any_ci(
+        std.bytes.of_str("xx ZED@EXAMPLE.TEST yy"), needles)
+    assert contains_any_ci(std.bytes.of_str("xabcd"), needles)
+    assert contains_any_ci(std.bytes.of_str("xbc"), needles)
+    assert !contains_any_ci(std.bytes.of_str("nothing here"), needles)
+    let none: Vec<Vec<u8>> = []
+    assert !contains_any_ci(std.bytes.of_str("anything"), none)
+}
+
+test "v3 collation classes and printable-ASCII norm" {
+    assert coll_norm("utf8mb4_general_ci") == 1
+    assert coll_norm("utf8mb4_unicode_ci") == 1
+    assert coll_norm("utf8mb4_unicode_520_ci") == 1
+    assert coll_norm("utf8mb4_uca1400_ai_ci") == 1
+    assert coll_norm("utf8mb4_general_nopad_ci") == 3
+    assert coll_norm("utf8mb4_bin") == 2
+    assert coll_norm("utf8mb4_0900_ai_ci") == 4
+    assert coll_norm("utf8mb4_turkish_ci") == 0
+    let (ok1, _e1, n1) = norm_bytes_for(1, std.bytes.of_str("AbC  "),
+                                        "`d`.`t`.`c`")
+    assert ok1 && hex_of(n1) == "616263"
+    let (ok2, _e2, n2) = norm_bytes_for(3, std.bytes.of_str("AbC  "),
+                                        "`d`.`t`.`c`")
+    assert ok2 && hex_of(n2) == "6162632020"
+    let (ok3, e3, _n3) = norm_bytes_for(1, std.bytes.of_str("a\t"),
+                                        "`d`.`t`.`c`")
+    assert !ok3 && contains_ci(std.bytes.of_str(e3),
+                               std.bytes.of_str("`d`.`t`.`c`"))
+    let (ok4, _e4, _n4) = norm_bytes_for(1,
+        std.bytes.of_str("café"), "`d`.`t`.`c`")
+    assert !ok4
+    let (ok5, _e5, n5) = norm_bytes_for(2, std.bytes.of_str("a\t"),
+                                        "`d`.`t`.`c`")
+    assert ok5 && hex_of(n5) == "6109"
+}
+
+test "v3 json validator and needle rule" {
+    assert json_valid(std.bytes.of_str("{\"a\":[1,\"x\",true,null]}"))
+    assert json_valid(std.bytes.of_str("null"))
+    assert json_valid(std.bytes.of_str("\"\""))
+    assert !json_valid(std.bytes.of_str("{not json}"))
+    assert !json_valid(std.bytes.of_str(""))
+    assert !json_valid(std.bytes.of_str("[1,]"))
+    assert !needle_searchable(std.bytes.of_str("null"))
+    assert !needle_searchable(std.bytes.of_str("NULL"))
+    assert !needle_searchable(std.bytes.of_str("abc"))
+    assert needle_searchable(std.bytes.of_str("abcd"))
+}
+
+test "v3 exact-bytes policy syntax" {
+    let (ok1, _e1, pols1) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask exact\n"))
+    assert ok1 && pols1[0].exact
+    let (ok2, _e2, pols2) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask email exact\n"))
+    assert ok2 && pols2[0].exact && pols2[0].domain == "email"
+    let (ok3, _e3, _p3) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask doc.email\n"))
+    assert !ok3
+    let (ok4, _e4, _p4) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` keep exact\n"))
+    assert !ok4
+}
+
+test "v3 lex_one agrees with lex on oracle corpus" {
+    let sql = "INSERT INTO `o` VALUES (1,'it''s','x\\'),(9,\\'y'),"
+    sql.push("(2,'a\\\\','b\\\\\\\\'),(3,'',NULL),")
+    sql.push("(4,'NULL','\\0\\Z\\n\\t\\r\\\"\\b');\n")
+    sql.push("INSERT INTO `o` (`b`,`id`,`a`) VALUES ")
+    sql.push("(_binary 'q;\\n-- z',5,'/* no */'),")
+    sql.push("(0x00FF27,6,'\\%\\_\\q'),(X'4142',7,'é');\n")
+    let data = std.bytes.of_str(sql)
+    let k0: Vec<u64> = []
+    let s0: Vec<u64> = []
+    let e0: Vec<u64> = []
+    let (ok0, _p0, _e0) = lex(data, mut k0, mut s0, mut e0)
+    assert ok0
+    let k1: Vec<u64> = []
+    let s1: Vec<u64> = []
+    let e1: Vec<u64> = []
+    let i: u64 = 0
+    while i < data.len() {
+        let (status, kind, end, _err) = lex_one(data, i, true)
+        assert status == 0
+        k1.push(kind)
+        s1.push(i)
+        e1.push(end)
+        i = end
+    }
+    assert k1.len() == k0.len()
+    for t in 0..k0.len() {
+        assert k1[t] == k0[t] && s1[t] == s0[t] && e1[t] == e0[t]
+    }
+}
+
+test "v4 check-ok policy syntax and norm identity" {
+    let (ok1, _e1, pols1) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask phone check-ok\n"))
+    assert ok1 && pols1[0].check_ok && pols1[0].domain == "phone"
+    let (ok2, _e2, pols2) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask check-ok exact\n"))
+    assert ok2 && pols2[0].check_ok && pols2[0].exact
+    let (ok3, _e3, pols3) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` marker check-ok\n"))
+    assert ok3 && pols3[0].check_ok
+    let (ok4, _e4, _p4) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` keep check-ok\n"))
+    assert !ok4
+    let (ok5, _e5, _p5) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`c` mask exact exact\n"))
+    assert !ok5
+    assert norm_is_identity(1, std.bytes.of_str("abc@example.test"))
+    assert !norm_is_identity(1, std.bytes.of_str("Abc@example.test"))
+    assert !norm_is_identity(1, std.bytes.of_str("abc "))
+    assert norm_is_identity(3, std.bytes.of_str("abc "))
+    assert norm_is_identity(2, std.bytes.of_str("AbC\t"))
+    assert !norm_is_identity(0, std.bytes.of_str("abc"))
+    // large needle is searchable without a keyword copy
+    assert needle_searchable(std.bytes.of_str("nullnull"))
+}
+
+test "v5 link domain, len, default domain, 0900 norm" {
+    let (ok1, _e1, pols1) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`phone` mask link=phone len=20\n`d`.`u`.`phone` mask phone len=20\n`d`.`t`.`email` mask\n"))
+    assert ok1 && pols1[0].domain == "phone"
+        && pols1[0].fake_len == 20 && pols1[0].explicit_domain
+    assert pols1[1].domain == "phone" && pols1[1].fake_len == 20
+    // no domain: qualified column is its own domain, not "email"
+    assert !pols1[2].explicit_domain
+        && pols1[2].domain != "email"
+    let (ok2, _e2, _p2) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` mask link=x len=20\n`d`.`u`.`a` mask link=x len=21\n"))
+    assert !ok2
+    let (ok3, _e3, _p3) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` mask link=x len=14\n"))
+    assert !ok3
+    let (ok4, _e4, _p4) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` mask link=bad.name\n"))
+    assert !ok4
+    // 0900: lower-case only, trailing space kept (Duet 778)
+    let (ok5, _e5, n5) = norm_bytes_for(4,
+        std.bytes.of_str("AbC  "), "`d`.`t`.`c`")
+    assert ok5 && hex_of(n5) == "6162632020"
+    assert norm_is_identity(4, std.bytes.of_str("abc "))
+    assert !norm_is_identity(4, std.bytes.of_str("Abc"))
+    // disk reserve-before-write core
+    assert disk_reserve_ok(90, 10, 100)
+    assert !disk_reserve_ok(90, 11, 100)
+    assert disk_reserve_ok(90, 1000000, 0)
+    // collision key is exactly the fake text
+    assert hex_of(pseudo_key_of("m-0123456789abcdefgh", 20))
+        == hex_of(std.bytes.of_str("m-0123456789abcdefgh"))
+    assert hex_of(pseudo_key_of("\"m-0123456789abcdefghijklmnopqrs\"", 31))
+        == hex_of(std.bytes.of_str("m-0123456789abcdefghijklmnopqrs"))
+}
+
+test "v6 m-base36 encoding, namespace, key id" {
+    let dig = sha256_of(std.bytes.of_str("synthetic"))
+    let f15 = pseudo_encode(dig, 15)
+    assert f15.len() == 15 && f15[0..2].clone() == "m-"
+    let f31 = pseudo_encode(dig, 31)
+    assert f31.len() == 31 && f31[0..2].clone() == "m-"
+    // alphabet is lowercase base36 only
+    let fb = std.bytes.of_str(f31)
+    for i in 2..fb.len() {
+        assert is_digit(fb[i]) || (fb[i] >= 97 && fb[i] <= 122)
+    }
+    assert pseudo_bits(15) == 67 && pseudo_bits(20) == 93
+    assert pseudo_safe_1pct(15) == "1.8e9"
+    // class is out of the HMAC prefix (Duet 791)
+    assert pseudo_domain("email") == "blood-mask/v6/email/norm-v1"
+    // namespace scopes default and explicit domains alike
+    let (okp, _ep, pols) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` mask link=email\n`d`.`t`.`b` mask\n"))
+    assert okp
+    apply_namespace(mut pols, "shop-a")
+    assert pols[0].domain == "ns:6:shop-a:email"
+    assert pols[1].domain[0..10].clone() == "ns:6:shop-"
+    // key id: stable per key, differs across keys, 32 hex
+    // (128-bit, v7 Dots 804)
+    assert key_id("synthetic-key-0123456789abcdef0123").len() == 32
+    assert key_id("synthetic-key-0123456789abcdef0123")
+        == key_id("synthetic-key-0123456789abcdef0123")
+    assert key_id("synthetic-key-0123456789abcdef0123")
+        != key_id("other-key-0123456789abcdef01234567")
+}
+
+test "v7 null/fixed policy, fixed_literal validation" {
+    let pol_text = "`d`.`t`.`born` null\n"
+    pol_text.push("`d`.`t`.`hired` fixed:2000-01-01\n")
+    pol_text.push("`d`.`t`.`city` keep leak-ok\n")
+    pol_text.push("`d`.`t`.`email` mask link=email keep-meta\n")
+    let (okp, _ep, pols) = parse_policy(std.bytes.of_str(pol_text))
+    assert okp
+    assert pols[0].action == 3 && pols[1].action == 4
+    assert pols[1].fixed_val == "2000-01-01"
+    assert pols[2].leak_ok && pols[3].keep_meta
+    // modifiers on the wrong action refuse
+    let (ok2, _e2, _p2) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` mask leak-ok\n"))
+    assert !ok2
+    let (ok3, _e3, _p3) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` keep keep-meta\n"))
+    assert !ok3
+    let (ok4, _e4, _p4) = parse_policy(std.bytes.of_str(
+        "`d`.`t`.`a` fixed:\n"))
+    assert !ok4
+    // date validation incl. leap years and zero dates
+    let (f1, l1, _w1) = fixed_literal("date", 0, 0, false,
+                                      "2000-02-29")
+    assert f1 && l1 == "'2000-02-29'"
+    let (f2, _l2, _w2) = fixed_literal("date", 0, 0, false,
+                                       "2001-02-29")
+    assert !f2
+    let (f3, _l3, _w3) = fixed_literal("date", 0, 0, false,
+                                       "0000-00-00")
+    assert !f3
+    let (f4, l4, _w4) = fixed_literal(
+        "datetime", 0, 0, false, "2000-01-01T00:00:00")
+    assert f4 && l4 == "'2000-01-01 00:00:00'"
+    let (f5, _l5, _w5) = fixed_literal(
+        "timestamp", 0, 0, false, "1960-01-01 00:00:00")
+    assert !f5
+    let (f6, l6, _w6) = fixed_literal("time", 0, 0, false,
+                                      "-12:00:00")
+    assert f6 && l6 == "'-12:00:00'"
+    let (f7, _l7, _w7) = fixed_literal("year", 0, 0, false,
+                                       "1800")
+    assert !f7
+    // numeric ranges, unsigned, decimal precision/scale
+    let (f8, l8, _w8) = fixed_literal("bigint", 0, 0, false, "0")
+    assert f8 && l8 == "0"
+    let (f9, _l9, _w9) = fixed_literal("tinyint", 0, 0, false,
+                                       "128")
+    assert !f9
+    let (f10, _l10, _w10) = fixed_literal("int", 0, 0, true,
+                                          "-1")
+    assert !f10
+    let (f11, _l11, _w11) = fixed_literal(
+        "bigint", 0, 0, false, "9223372036854775808")
+    assert !f11
+    let (f12, l12, _w12) = fixed_literal("decimal", 6, 2, false,
+                                         "0.00")
+    assert f12 && l12 == "0.00"
+    let (f13, _l13, _w13) = fixed_literal("decimal", 6, 2, false,
+                                          "12345.00")
+    assert !f13
+    let (f14, _l14, _w14) = fixed_literal("varchar", 50, 0, false,
+                                          "x")
+    assert !f14
+    let (f15, l15, _w15) = fixed_literal("bool", 0, 0, false,
+                                         "true")
+    assert f15 && l15 == "1"
+}
+
+test "v7 leak boundary, bloom sizing" {
+    // Rosemont: no boundary; 'call Rose': boundary
+    let hay = std.bytes.of_str("Rosemont")
+    assert !boundary_ok_mem(hay, 0, 4)
+    let hay2 = std.bytes.of_str("call Rose")
+    assert boundary_ok_mem(hay2, 5, 9)
+    let hay3 = std.bytes.of_str("'anna@x.test'")
+    assert boundary_ok_mem(hay3, 1, 5)
+    // adaptive bloom: floor, scale, cap
+    assert bloom_bytes_for(0) == 65536
+    assert bloom_bytes_for(29000000) > 1000000
+        && bloom_bytes_for(29000000) < 2000000
+    assert bloom_bytes_for(10000000000) == 12582912
+    // prefix keys
+    assert prefix_key(std.bytes.of_str("Rose"), 4)
+        == prefix_key(std.bytes.of_str("rose"), 4)
+}

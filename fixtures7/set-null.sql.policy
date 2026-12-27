@@ -1,0 +1,2 @@
+`synthetic`.`t`.`born` null
+`synthetic`.`t`.`note` keep leak-ok

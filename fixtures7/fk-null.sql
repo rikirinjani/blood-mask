@@ -1,0 +1,5 @@
+USE `synthetic`;
+CREATE TABLE `p` (`id` varchar(50) COLLATE utf8mb4_general_ci NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB;
+CREATE TABLE `c` (`pid` bigint DEFAULT NULL, FOREIGN KEY (`pid`) REFERENCES `p` (`id`)) ENGINE=InnoDB;
+INSERT INTO `p` VALUES ('5550101234');
+INSERT INTO `c` VALUES (5550101234),(NULL);

@@ -1,0 +1,4 @@
+`synthetic`.`accounts`.`id` keep
+`synthetic`.`accounts`.`email` mask link=email
+`synthetic`.`accounts`.`phone` mask link=phone len=20
+`synthetic`.`accounts`.`doc` mask link=doc

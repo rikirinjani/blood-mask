@@ -1,0 +1,3 @@
+`synthetic`.`t`.`id` keep
+`synthetic`.`t`.`email` mask email
+`synthetic`.`t`.`note` keep

@@ -1,0 +1,2 @@
+`synthetic`.`t`.`first_name` mask link=first_name
+`synthetic`.`t`.`label` keep

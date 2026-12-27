@@ -1,0 +1,14 @@
+mask
+.blood/
+out/
+out2/
+out3/
+out4/
+out5/
+out6/
+out7/
+out8/
+stress/
+stress-work/
+__pycache__/
+*.pyc

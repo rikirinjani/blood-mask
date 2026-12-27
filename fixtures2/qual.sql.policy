@@ -1,0 +1,2 @@
+`db_a`.`contacts`.`id` keep
+`db_a`.`contacts`.`email` mask email

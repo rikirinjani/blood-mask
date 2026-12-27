@@ -1,0 +1,1 @@
+USE `synthetic`,(3,'cut@example.test')CREATE TABLE `t` (`id` int, `email` varchar(255) COLLATE utf8mb4_general_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4,(3,'cut@example.test')INSERT INTO `t` VALUES (1,'zed@example.test'),(2,'other@example.test'),(3,'cut@example.test')

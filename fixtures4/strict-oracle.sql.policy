@@ -1,0 +1,12 @@
+`synthetic`.`accounts`.`id` keep
+`synthetic`.`accounts`.`email` mask email
+`synthetic`.`accounts`.`phone` mask phone
+`synthetic`.`accounts`.`code` mask code
+`synthetic`.`accounts`.`status` keep
+`synthetic`.`accounts`.`joined` keep
+`synthetic`.`accounts`.`doc` mask doc
+`synthetic`.`accounts`.`note` mask note
+`synthetic`.`accounts`.`age` keep
+`synthetic`.`orders`.`id` keep
+`synthetic`.`orders`.`email` mask email
+`synthetic`.`orders`.`amount` keep

@@ -1,0 +1,5 @@
+`synthetic`.`p`.`a` mask link=ka
+`synthetic`.`p`.`b` mask link=kb
+`synthetic`.`c`.`id` keep
+`synthetic`.`c`.`a` mask link=ka
+`synthetic`.`c`.`b` mask link=kb

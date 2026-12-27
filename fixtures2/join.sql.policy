@@ -1,0 +1,4 @@
+`synthetic`.`a`.`id` keep
+`synthetic`.`a`.`email` mask email
+`synthetic`.`b`.`id` keep
+`synthetic`.`b`.`email` mask email

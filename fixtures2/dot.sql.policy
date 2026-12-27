@@ -1,0 +1,2 @@
+`db.x`.`con.tacts`.`id` keep
+`db.x`.`con.tacts`.`e.mail` mask email

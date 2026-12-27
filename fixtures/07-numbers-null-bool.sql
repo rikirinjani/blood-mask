@@ -1,0 +1,2 @@
+CREATE TABLE `t` (`a` bigint, `b` double, `c` tinyint, `d` datetime);
+INSERT INTO `t` VALUES (-42,3.14159,TRUE,'2026-01-01 00:00:00'),(18446744073709551615,1e10,FALSE,NULL),(0,1.5E-3,NULL,'2026-12-27 09:06:31'),(+7,.5,1,'1970-01-01 00:00:01');
