@@ -537,3 +537,43 @@ test "v9 escaped needle forms, sandbox, whole-needle hash" {
     assert hash64_lower(std.bytes.of_str("Townvill1"))
         != hash64_lower(std.bytes.of_str("Townvill2"))
 }
+
+test "v10 decoded kept values" {
+    // plain literal: decoded bytes stand in raw output, skip
+    let (s1, _d1) = kept_decoded_value(
+        std.bytes.of_str("'call Alice'"), 0)
+    assert s1 == 0
+    // mixed escaping: one \', the next '' -- decoded whole
+    let (s2, d2) = kept_decoded_value(
+        std.bytes.of_str("'call O\\'Brien O''Neil'"), 0)
+    assert s2 == 1
+    assert bytes_eq(d2, std.bytes.of_str("call O'Brien O'Neil"))
+    // hex / binary / 0x literals decode (--values decoder)
+    let (s3, d3) = kept_decoded_value(
+        std.bytes.of_str("X'63616c6c'"), 0)
+    assert s3 == 1 && bytes_eq(d3, std.bytes.of_str("call"))
+    let (s4, d4) = kept_decoded_value(
+        std.bytes.of_str("0x63616c6c"), 1)
+    assert s4 == 1 && bytes_eq(d4, std.bytes.of_str("call"))
+    let (s5, d5) = kept_decoded_value(
+        std.bytes.of_str("B'01100001'"), 0)
+    assert s5 == 1 && bytes_eq(d5, std.bytes.of_str("a"))
+    // odd-length X'..' undecodable, signed hex is arithmetic
+    let (s6, _d6) = kept_decoded_value(
+        std.bytes.of_str("X'abc'"), 0)
+    assert s6 == 2
+    let (s7, _d7) = kept_decoded_value(
+        std.bytes.of_str("-0x6361"), 1)
+    assert s7 == 0
+    // _binary simple inner slice skips, escaped decodes
+    let (s8, _d8) = kept_decoded_value(
+        std.bytes.of_str("_binary'call'"), 0)
+    assert s8 == 0
+    let (s9, d9) = kept_decoded_value(
+        std.bytes.of_str("_binary'ca\\'ll'"), 0)
+    assert s9 == 1 && bytes_eq(d9, std.bytes.of_str("ca'll"))
+    // plain number / bool kinds never transform
+    let (s10, _d10) = kept_decoded_value(
+        std.bytes.of_str("12345"), 1)
+    assert s10 == 0
+}

@@ -1016,3 +1016,95 @@ Regression: blood check ok, test 23/23, gate2 55/55, gate3
 covers snapshot integration + truncation refusal. Synthetic
 only, local, nothing published. Descriptors omit defaults,
 non-PK indexes, enum/set members, auto_increment.
+
+## Round 10 — decoded kept-value leak search (2026-12-27)
+
+Per Dots seq 849. Local only, synthetic only, nothing
+published/pushed, nothing posted to the room by this round.
+`main.blood` 10,351 -> 11,481 lines, `main_tests.blood`
+539 -> 579, new `gate10.py` 334, binary `mask` 878,080 B.
+`blood check` ok, `blood test` 24/24, `blood lint` 264
+advice/warning lines (needless-clone family, not cleaned).
+HMAC prefix stays blood-mask/v6: v6-v10 fakes join; the
+--snapshot stream version is unchanged (9).
+
+### What was built
+
+- **Decoded kept values (Dots 849)**: a kept INSERT literal
+  whose form transforms its bytes -- mixed SQL escaping (one
+  quote `\'`, the next `''`), `X'..'`/`B'..'`, unsigned
+  `0x..`/`0b..`, escaped `_binary'...'` -- is decoded with
+  the `--values` decoder (`decode_string_token`, plus the
+  snapshot `0x`/`0b` byte rule factored into
+  `decode_hex_number`) and searched against the raw
+  (normalised) masked/marker/null/fixed originals only.
+  Plain kept literals are not re-searched: their decoded
+  bytes already stand contiguous in the raw output the v9
+  search scans. Raw-only needles mean a decoded literal
+  backslash-n does not false-match a newline original.
+  `keep leak-ok` columns are excluded by name; an
+  odd-length `X'..'` kept literal refuses undecodable, as
+  `--values` does. Refusals name the source column + count
+  ("masked original still present in decoded kept value"),
+  never the value, and leave a pre-existing output untouched.
+- **Memory tracked**: streaming spills decoded kept values
+  to the private 0700 work dir (0600 files, disk-budget
+  counted via `pipe_spill_live`, removed on success/refusal),
+  one 0 separator + one 16-byte span record per value, so a
+  match must lie inside a single kept value (a needle
+  spanning two values is not a leak). Raw originals stage
+  as a second needle set only when a transformed kept value
+  exists, reusing the AC / short-Bloom / long length+hash
+  machinery with span logic inverted to require-inside-kept;
+  caps unchanged (token 17 MiB, AC 256 KiB per set, adaptive
+  Bloom <=12 MiB, spill leaf 1 MiB). One kept value is
+  decoded at a time. Receipt prints
+  `decoded_kept_values=`/`decoded_kept_bytes=`;
+  `BLOOD_MASK_DEBUG_RSS=1` adds a `decoded_leak_done` phase.
+  The `--chunk` in-memory pipeline searches the same decoded
+  values (concatenated with spans) and agrees on the
+  headline cases.
+- README/help bounds restated: comment/DDL/header copies
+  are still searched raw/canonical only (not decoded),
+  percent/HTML encodings and mixed escaping inside a kept
+  JSON value's inner JSON layer are not decoded, whole
+  values only, short-needle word boundary applies inside
+  the decoded value (hex `Rosemont` passes, hex
+  `call Rose` refuses).
+
+### Gate results
+
+- blood test 24/24; gate 20+14, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23, gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 **25/25** -- mixed-escape,
+  `X'..'`, `0x..`, `B'..'`, `_binary` mixed, double-quote
+  mixed, hex-before-masked-row, INSERT SET hex and
+  short-boundary hex kept notes all refuse with sentinel
+  untouched (mixed + hex also in `--chunk`); clean hex/mixed,
+  plain (decoded_kept_values=0), Rosemont, leak-ok, literal
+  backslash-n and cross-value controls pass; NUL original
+  inside one hex value refuses; odd `X'abc'` refuses.
+- Scale (isolated child RSS, synthetic): 120,000 distinct
+  masked emails + hex kept notes wall 1.1 s, RSS 13.5 MiB,
+  decoded_kept_values=120000; one hex leak among 30,000
+  refuses, sentinel intact; 60,000 distinct 5-char codes +
+  hex kept notes (short-needle Bloom decoded path) wall
+  2.2 s, RSS 17.7 MiB; no work-dir leftovers. Extra probes
+  (not gates): nulled original in a hex note in another
+  table refuses; 1 MiB hex kept note clean passes /
+  leak-at-end refuses, VmHWM ~5.8 MiB both.
+
+### Failed / untested / not taken (v10)
+
+- No local MariaDB/MySQL: parser-level change, no new
+  server fixture; decoded bytes are the `--values` oracle
+  bytes Duet already measured (seq 721).
+- Comment/DDL/header copies, percent/HTML encodings and
+  JSON-inner mixed escapes remain undecoded (README states
+  each); part-of-value copies still not caught.
+- Disk estimate unchanged (6x + allowance): the decoded
+  spill (<= transformed kept bytes) and raw needle set are
+  budget-counted live, so a crafted shape past the estimate
+  refuses closed naming --disk-budget rather than exceeding
+  silently. Views/triggers/routines, GTID_PURGED, drop
+  disposition still refuse/not implemented; lint not cleaned.

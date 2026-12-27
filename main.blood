@@ -1,6 +1,24 @@
 namespace mask
 
-// blood-mask v9 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v10 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v10 (Dots seq 849): decoded kept-value leak search. A kept
+// INSERT value whose literal form transforms its bytes (mixed
+// SQL escaping, X'..'/B'..', unsigned 0x../0b..) is decoded with
+// the --values decoder (decode_string_token) and searched, in
+// stage 2, against the raw (normalised) masked originals only --
+// so 'call O\'Brien O''Neil' and X'63616c6c...' spelling a masked
+// original refuse, while a decoded literal backslash-n does not
+// false-match a newline original. Plain kept literals need no
+// second pass: their decoded bytes stand contiguous in the raw
+// output the v9 search already scans. Streaming: decoded kept
+// values spill to the private work dir (0600, disk-budget
+// counted, one 0 separator + a span record per value so a match
+// must lie inside one value); raw needles stage as a second set
+// only when a transformed kept value exists, reusing the AC /
+// Bloom / length+hash machinery with span-skipping inverted to
+// require-inside-a-kept-value. Memory stays bounded by the same
+// caps (token, AC 256 KiB per set, adaptive Bloom <=12 MiB).
+// HMAC prefix stays blood-mask/v6: v6-v10 fakes join.
 // v9 (Duet seq 830 / Dots seq 832, source run by both): leak
 // search stages canonical escaped forms of each whole original
 // (SQL backslash, doubled quotes, JSON, JSON-in-SQL) and the
@@ -1341,6 +1359,97 @@ fn literal_prefix(data: [u8], s: u64, e: u64) -> str {
     (try std.text.from_utf8(out)).ok() ?? "?"
 }
 
+// Decode an unsigned 0x../0b.. number token to its bytes, the
+// --snapshot bytes rule (0x64 is byte "d", 0x0064 two bytes, an
+// odd hex digit count left-pads one nibble). Caller checked the
+// 0x/0b prefix and no sign: -0x64 is arithmetic, not bytes.
+fn decode_hex_number(raw: [u8]) -> Vec<u8> {
+    let dec: Vec<u8> = []
+    if raw[1] == 120 || raw[1] == 88 {
+        let i: u64 = 2
+        if (raw.len() - 2) % 2 == 1 {
+            dec.push(hex_val(raw[i]).to_u8())
+            i += 1
+        }
+        while i + 1 < raw.len() {
+            dec.push((hex_val(raw[i]) * 16
+                + hex_val(raw[i + 1])).to_u8())
+            i += 2
+        }
+    } else {
+        let nbits = raw.len() - 2
+        let first = if nbits % 8 == 0 { 8 } else { nbits % 8 }
+        let i: u64 = 2
+        let take = first
+        while i < raw.len() {
+            let cur: u64 = 0
+            for _j in 0..take {
+                cur = cur * 2 + (raw[i] - 48).to_u64()
+                i += 1
+            }
+            dec.push(cur.to_u8())
+            take = 8
+        }
+    }
+    dec
+}
+
+// Decoded form of one kept INSERT value, for the v10 leak
+// search (Dots seq 849). vkind: 0 string/prefixed literal,
+// 1 number (sign included), other kinds never transform.
+// Returns (status, bytes): 0 = plain, decoded bytes already
+// stand contiguous in the raw output, nothing to spill;
+// 1 = transformed literal, bytes is the --values decoding
+// (decode_string_token / decode_hex_number) to search;
+// 2 = undecodable (odd-length X'..': the --values decoder
+// refuses it, so mask mode refuses closed too).
+fn kept_decoded_value(vbytes: [u8], vkind: u64)
+        -> (u64, Vec<u8>) {
+    if vkind == 0 {
+        let prefix = literal_prefix(vbytes, 0, vbytes.len())
+        if prefix == "x" || prefix == "b" {
+            let (okd, dec) = decode_string_token(
+                vbytes, 0, vbytes.len())
+            if !okd { return (2, []) }
+            return (1, dec)
+        }
+        let q: u64 = 0
+        while q < vbytes.len() && vbytes[q] != 39
+            && vbytes[q] != 34 {
+            q += 1
+        }
+        if q >= vbytes.len() { return (2, []) }
+        let transformed = false
+        for k in q + 1..vbytes.len() - 1 {
+            // a backslash escape, or a quote inside the literal
+            // (only a doubled quote can stand there): either way
+            // the decoded bytes are not the raw inner slice.
+            // Mixed escaping (one \', the next '') lands here.
+            if vbytes[k] == 92 || vbytes[k] == vbytes[q] {
+                transformed = true
+                break
+            }
+        }
+        if !transformed { return (0, []) }
+        let (okd, dec) = decode_string_token(vbytes, 0,
+                                             vbytes.len())
+        if !okd { return (2, []) }
+        return (1, dec)
+    }
+    if vkind == 1 {
+        let raw: Vec<u8> = []
+        for k in 0..vbytes.len() {
+            if !is_ws(vbytes[k]) { raw.push(vbytes[k]) }
+        }
+        if raw.len() > 2 && raw[0] == 48
+            && (raw[1] == 120 || raw[1] == 88
+                || raw[1] == 98 || raw[1] == 66) {
+            return (1, decode_hex_number(raw))
+        }
+    }
+    (0, [])
+}
+
 // HMAC-SHA256 (key from the environment, never from the policy file
 // or the dump). Pseudonyms are pseudonymised, not anonymous: anyone
 // with the key can test a guessed original.
@@ -1420,8 +1529,11 @@ struct Ctx {
     db_names: Vec<str>, db_cs: Vec<str>, db_coll: Vec<str>,
     seen_norm: std.Map<str, str>, seen_pseudo: std.Map<str, str>,
     needles: Vec<Vec<u8>>, needle_pis: Vec<u64>,
+    // v10: decoded transformed kept values (in-memory pipeline;
+    // streaming spills them instead), leak-ok columns excluded
+    kept_decoded: Vec<Vec<u8>>,
     key: str,
-    // --snapshot (Delta v2 stream): schema/drop lines queued by
+    // --snapshot (Delta v3 stream): schema/drop lines queued by
     // CREATE/DROP TABLE analysis, flushed by the streaming
     // pipeline in statement order
     snapshot: bool, snap_lines: Vec<str>, fk_grp: Vec<u64>
@@ -2423,23 +2535,375 @@ fn unique_key_cols(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (cols, labels, prefixes)
 }
 
-// --snapshot schema line for one CREATE TABLE (Delta v2):
-//   !schema <db_hex> <table_hex> <cols> <pk> <fks>
+// --snapshot schema line for one CREATE TABLE (Delta v3):
+//   !schema <db_hex> <table_hex> <cols> <pk> <fks> <indexes>
 // cols: name_hex:type_desc_hex,... in declaration order;
 // pk: name_hex,... or - ; fks: groups separated by ; with
 // pairs child_hex>refdb_hex.reftable_hex.refcol_hex joined
-// by , (a multi-pair group is one composite FK), or -.
+// by , (a multi-pair group is one composite FK), or -;
+// indexes: hex(index_descriptor) joined by ; or - (UNIQUE /
+// INDEX / FULLTEXT / SPATIAL, inline and table-level; the
+// PRIMARY KEY is the pk field, not repeated here).
 // Type descriptor is canonicalised only where the server
 // treats spellings as the same type (integer display width
-// dropped, bool/integer/numeric aliases folded); defaults,
-// indexes (other than the PK), enum/set members and
-// auto_increment are not captured -- stated in README.
-fn snapshot_type_desc(ctx: Ctx, cidx: u64) -> str {
+// dropped, bool/integer/numeric/serial aliases folded) and
+// now also carries enum/set members, AUTO_INCREMENT and the
+// DEFAULT. Literal-bearing parts (enum/set members, string /
+// bytes / expression defaults, functional index expressions,
+// index options) are SHA-256 fingerprints of the decoded /
+// normalised form, never the literal itself: Delta output
+// must not carry original values, and a fingerprint still
+// makes equal-rows-but-different-constraint snapshots differ.
+// CHECK constraints, generated columns, comments, ON UPDATE,
+// FK names/actions, table options and partitioning are NOT
+// modelled; Delta states schema_scope=modeled_only.
+
+fn snap_sha256_hex(msg: Vec<u8>) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(msg)
+    hex_of(h.finish())
+}
+
+fn snap_push_u64_bytes(mut buf: Vec<u8>, v: u64) {
+    if v == 0 { buf.push(48); return }
+    let rev: Vec<u8> = []
+    let x = v
+    while x > 0 {
+        rev.push((48 + x % 10).to_u8())
+        x = x / 10
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        buf.push(rev[i])
+    }
+}
+
+fn snap_push_len_prefixed(mut buf: Vec<u8>, part: Vec<u8>) {
+    snap_push_u64_bytes(mut buf, part.len())
+    buf.push(58)
+    for i in 0..part.len() { buf.push(part[i]) }
+    buf.push(59)
+}
+
+// Normalised token bytes for fingerprinting an expression /
+// option list: words upper-cased, numbers lower-cased,
+// identifiers exact, string literals decoded and
+// length-prefixed (with their introducer prefix), trivia
+// dropped. Two spellings the server reads as the same
+// expression fingerprint alike; the literal never appears.
+fn snap_norm_tokens(data: [u8], kinds: Vec<u64>,
+                    starts: Vec<u64>, ends: Vec<u64>,
+                    a: u64, b: u64) -> Vec<u8> {
+    let buf: Vec<u8> = []
+    for t in a..b {
+        if is_trivia(kinds[t]) { continue }
+        if kinds[t] == T_STRING || kinds[t] == T_PREFIXED {
+            buf.push(115)
+            let pfx = literal_prefix(data, starts[t], ends[t])
+            let pb = std.bytes.of_str(pfx)
+            for i in 0..pb.len() { buf.push(pb[i]) }
+            buf.push(58)
+            let (okd, decoded) = decode_string_token(
+                data, starts[t], ends[t])
+            if okd {
+                snap_push_len_prefixed(mut buf, decoded)
+            } else {
+                let raw: Vec<u8> = []
+                for k in starts[t]..ends[t] { raw.push(data[k]) }
+                snap_push_len_prefixed(mut buf, raw)
+            }
+        } else if kinds[t] == T_QIDENT {
+            buf.push(105)
+            snap_push_len_prefixed(mut buf,
+                ident_bytes(data, kinds, starts, ends, t))
+        } else if kinds[t] == T_WORD {
+            buf.push(119)
+            for k in starts[t]..ends[t] { buf.push(upper(data[k])) }
+            buf.push(59)
+        } else if kinds[t] == T_NUMBER {
+            buf.push(110)
+            for k in starts[t]..ends[t] {
+                buf.push(lower_byte(data[k]))
+            }
+            buf.push(59)
+        } else {
+            buf.push(121)
+            for k in starts[t]..ends[t] { buf.push(data[k]) }
+            buf.push(59)
+        }
+    }
+    buf
+}
+
+fn snap_matching_paren(data: [u8], kinds: Vec<u64>,
+                       starts: Vec<u64>, open: u64, b: u64) -> u64 {
+    let depth: i64 = 0
+    let j = open
+    while j < b {
+        if sym_is(data, kinds, starts, j, 40) { depth += 1 }
+        if sym_is(data, kinds, starts, j, 41) {
+            depth -= 1
+            if depth == 0 { return j }
+        }
+        j += 1
+    }
+    b
+}
+
+// Canonical exact-decimal text for a numeric DEFAULT, so
+// 1, 1.0, 1e0 and +01 fingerprint alike (value = digits *
+// 10^exp, digits with no leading/trailing zero; hex/binary
+// likewise stripped). Anything unparseable keeps its
+// lower-cased spelling.
+fn snap_canon_number(negative: bool, raw: str) -> str {
+    let rb = std.bytes.of_str(raw)
+    if rb.len() > 2 && rb[0] == 48
+        && (rb[1] == 120 || rb[1] == 88
+            || rb[1] == 98 || rb[1] == 66) {
+        let kind = if rb[1] == 120 || rb[1] == 88 { "0x" }
+                   else { "0b" }
+        let i: u64 = 2
+        while i + 1 < rb.len() && rb[i] == 48 { i += 1 }
+        let out = if negative { "-" } else { "" }
+        out.push(kind.clone())
+        for k in i..rb.len() {
+            let one: Vec<u8> = [lower_byte(rb[k])]
+            out.push((try std.text.from_utf8(one)).ok() ?? "")
+        }
+        return out
+    }
+    let epos = rb.len()
+    for i in 0..rb.len() {
+        if rb[i] == 101 || rb[i] == 69 { epos = i; break }
+    }
+    let exp10: i64 = 0
+    if epos < rb.len() {
+        let i = epos + 1
+        let eneg = false
+        if i < rb.len() && (rb[i] == 43 || rb[i] == 45) {
+            eneg = rb[i] == 45
+            i += 1
+        }
+        if i >= rb.len() { return lower_str(raw) }
+        for k in i..rb.len() {
+            if !is_digit(rb[k]) { return lower_str(raw) }
+            exp10 = exp10 * 10 + (rb[k] - 48).to_i64()
+            if exp10 > 1000000 { return lower_str(raw) }
+        }
+        if eneg { exp10 = 0 - exp10 }
+    }
+    let digits: Vec<u8> = []
+    let frac_len: i64 = 0
+    let seen_dot = false
+    for i in 0..epos {
+        if rb[i] == 46 {
+            if seen_dot { return lower_str(raw) }
+            seen_dot = true
+        } else if is_digit(rb[i]) {
+            digits.push(rb[i])
+            if seen_dot { frac_len += 1 }
+        } else {
+            return lower_str(raw)
+        }
+    }
+    if digits.len() == 0 { return lower_str(raw) }
+    let lo: u64 = 0
+    while lo < digits.len() && digits[lo] == 48 { lo += 1 }
+    if lo >= digits.len() { return "0" }
+    let hi = digits.len()
+    let trailing: i64 = 0
+    while hi > lo && digits[hi - 1] == 48 {
+        hi -= 1
+        trailing += 1
+    }
+    exp10 = exp10 - frac_len + trailing
+    let out = if negative { "-" } else { "" }
+    for i in lo..hi {
+        let one: Vec<u8> = [digits[i]]
+        out.push((try std.text.from_utf8(one)).ok() ?? "")
+    }
+    out.push("e")
+    if exp10 < 0 {
+        out.push("-")
+        std.text.push_u64(mut out, (0 - exp10).to_u64())
+    } else {
+        std.text.push_u64(mut out, exp10.to_u64())
+    }
+    out
+}
+
+// " default=..." for one column segment, or "" when the
+// segment declares no DEFAULT at depth 0 (absent differs
+// from DEFAULT NULL). Literal defaults are fingerprinted.
+fn snap_default_desc(data: [u8], kinds: Vec<u64>,
+                     starts: Vec<u64>, ends: Vec<u64>,
+                     a: u64, b: u64) -> str {
+    let depth: i64 = 0
+    let first = next_m(kinds, a, b)
+    let t = a
+    while t < b {
+        if sym_is(data, kinds, starts, t, 40) { depth += 1 }
+        if sym_is(data, kinds, starts, t, 41) { depth -= 1 }
+        if depth == 0 && t != first
+            && word_is(data, kinds, starts, ends, t, "DEFAULT") {
+            let v = next_m(kinds, t + 1, b)
+            if v >= b { return " default=unknown" }
+            if sym_is(data, kinds, starts, v, 40) {
+                let close = snap_matching_paren(
+                    data, kinds, starts, v, b)
+                let end = if close < b { close + 1 } else { b }
+                let out = " default=expr:sha256:"
+                out.push(snap_sha256_hex(snap_norm_tokens(
+                    data, kinds, starts, ends, v, end)))
+                return out
+            }
+            if sym_is(data, kinds, starts, v, 45)
+                || sym_is(data, kinds, starts, v, 43) {
+                let nx = next_m(kinds, v + 1, b)
+                if nx < b && kinds[nx] == T_NUMBER {
+                    let out = " default=number:"
+                    out.push(snap_canon_number(
+                        data[starts[v]] == 45,
+                        ident_text(data, kinds, starts, ends, nx)))
+                    return out
+                }
+                return " default=unknown"
+            }
+            if kinds[v] == T_NUMBER {
+                let out = " default=number:"
+                out.push(snap_canon_number(false,
+                    ident_text(data, kinds, starts, ends, v)))
+                return out
+            }
+            if kinds[v] == T_STRING || kinds[v] == T_PREFIXED {
+                let pfx = literal_prefix(data, starts[v], ends[v])
+                let kind = if pfx == "x" || pfx == "b" {
+                    "bytes"
+                } else { "string" }
+                let buf: Vec<u8> = []
+                let pb = std.bytes.of_str(pfx)
+                for i in 0..pb.len() { buf.push(pb[i]) }
+                buf.push(58)
+                let (okd, decoded) = decode_string_token(
+                    data, starts[v], ends[v])
+                if okd {
+                    snap_push_len_prefixed(mut buf, decoded)
+                } else {
+                    let raw: Vec<u8> = []
+                    for k in starts[v]..ends[v] {
+                        raw.push(data[k])
+                    }
+                    snap_push_len_prefixed(mut buf, raw)
+                }
+                let out = " default="
+                out.push(kind.clone())
+                out.push(":sha256:")
+                out.push(snap_sha256_hex(buf))
+                return out
+            }
+            if word_is(data, kinds, starts, ends, v, "NULL") {
+                return " default=null"
+            }
+            if word_is(data, kinds, starts, ends, v, "TRUE") {
+                return " default=bool:true"
+            }
+            if word_is(data, kinds, starts, ends, v, "FALSE") {
+                return " default=bool:false"
+            }
+            // CURRENT_TIMESTAMP[(n)] and friends: fingerprint
+            // the word plus its optional parenthesised part
+            let end = v + 1
+            let nx = next_m(kinds, v + 1, b)
+            if nx < b && sym_is(data, kinds, starts, nx, 40) {
+                let close = snap_matching_paren(
+                    data, kinds, starts, nx, b)
+                end = if close < b { close + 1 } else { b }
+            }
+            let out = " default=expr:sha256:"
+            out.push(snap_sha256_hex(snap_norm_tokens(
+                data, kinds, starts, ends, v, end)))
+            return out
+        }
+        t += 1
+    }
+    ""
+}
+
+// " members=N:sha256:..." for an enum/set column segment.
+fn snap_members_desc(data: [u8], kinds: Vec<u64>,
+                     starts: Vec<u64>, ends: Vec<u64>,
+                     a: u64, b: u64) -> str {
+    let t = a
+    while t < b {
+        if word_is(data, kinds, starts, ends, t, "ENUM")
+            || word_is(data, kinds, starts, ends, t, "SET") {
+            let nx = next_m(kinds, t + 1, b)
+            if nx < b && sym_is(data, kinds, starts, nx, 40) {
+                let close = snap_matching_paren(
+                    data, kinds, starts, nx, b)
+                let buf: Vec<u8> = []
+                let count: u64 = 0
+                for u in nx + 1..close {
+                    if kinds[u] == T_STRING
+                        || kinds[u] == T_PREFIXED {
+                        let (okd, decoded) = decode_string_token(
+                            data, starts[u], ends[u])
+                        if okd {
+                            snap_push_len_prefixed(mut buf, decoded)
+                        } else {
+                            let raw: Vec<u8> = []
+                            for k in starts[u]..ends[u] {
+                                raw.push(data[k])
+                            }
+                            snap_push_len_prefixed(mut buf, raw)
+                        }
+                        count += 1
+                    }
+                }
+                let out = " members="
+                std.text.push_u64(mut out, count)
+                out.push(":sha256:")
+                out.push(snap_sha256_hex(buf))
+                return out
+            }
+        }
+        t += 1
+    }
+    " members=0:sha256:"
+        .clone()
+}
+
+fn snap_word_at_depth0(data: [u8], kinds: Vec<u64>,
+                       starts: Vec<u64>, ends: Vec<u64>,
+                       a: u64, b: u64, kw: str) -> bool {
+    let depth: i64 = 0
+    for t in a..b {
+        if sym_is(data, kinds, starts, t, 40) { depth += 1 }
+        if sym_is(data, kinds, starts, t, 41) { depth -= 1 }
+        if depth == 0
+            && word_is(data, kinds, starts, ends, t, kw) {
+            return true
+        }
+    }
+    false
+}
+
+fn snapshot_type_desc(ctx: Ctx, cidx: u64, data: [u8],
+                      kinds: Vec<u64>, starts: Vec<u64>,
+                      ends: Vec<u64>, seg_a: u64, seg_b: u64,
+                      has_seg: bool) -> str {
     let typ = ctx.cols[cidx].typ.clone()
+    let is_serial = typ == "serial"
     if typ == "integer" { typ = "int" }
     if typ == "bool" || typ == "boolean" { typ = "tinyint" }
     if typ == "numeric" || typ == "dec" { typ = "decimal" }
+    if is_serial { typ = "bigint" }
     let desc = typ.clone()
+    if (typ == "enum" || typ == "set") && has_seg {
+        desc.push(snap_members_desc(data, kinds, starts, ends,
+                                    seg_a, seg_b))
+    }
     let keep_len = typ == "char" || typ == "varchar"
         || typ == "binary" || typ == "varbinary"
         || typ == "bit" || typ == "decimal"
@@ -2459,7 +2923,332 @@ fn snapshot_type_desc(ctx: Ctx, cidx: u64) -> str {
         desc.push(" collate=")
         desc.push(ctx.cols[cidx].coll.clone())
     }
+    if is_serial || (has_seg && snap_word_at_depth0(
+            data, kinds, starts, ends, seg_a, seg_b,
+            "AUTO_INCREMENT")) {
+        desc.push(" auto_increment")
+    }
+    if has_seg {
+        desc.push(snap_default_desc(data, kinds, starts, ends,
+                                    seg_a, seg_b))
+    }
     desc
+}
+
+// Is token t a word that cannot be an index name here?
+fn snap_not_index_name(data: [u8], kinds: Vec<u64>,
+                       starts: Vec<u64>, ends: Vec<u64>,
+                       t: u64) -> bool {
+    if kinds[t] == T_QIDENT { return false }
+    if kinds[t] != T_WORD { return true }
+    word_is(data, kinds, starts, ends, t, "USING")
+        || word_is(data, kinds, starts, ends, t, "VISIBLE")
+        || word_is(data, kinds, starts, ends, t, "INVISIBLE")
+        || word_is(data, kinds, starts, ends, t, "COMMENT")
+        || word_is(data, kinds, starts, ends, t, "NOT")
+        || word_is(data, kinds, starts, ends, t, "NULL")
+        || word_is(data, kinds, starts, ends, t, "DEFAULT")
+        || word_is(data, kinds, starts, ends, t, "COLLATE")
+        || word_is(data, kinds, starts, ends, t, "CHECK")
+        || word_is(data, kinds, starts, ends, t, "REFERENCES")
+        || word_is(data, kinds, starts, ends, t, "PRIMARY")
+        || word_is(data, kinds, starts, ends, t, "AUTO_INCREMENT")
+        || word_is(data, kinds, starts, ends, t, "ON")
+        || word_is(data, kinds, starts, ends, t, "GENERATED")
+        || word_is(data, kinds, starts, ends, t, "KEY_BLOCK_SIZE")
+        || word_is(data, kinds, starts, ends, t, "WITH")
+        || word_is(data, kinds, starts, ends, t, "ENGINE_ATTRIBUTE")
+        || word_is(data, kinds, starts, ends, t,
+                   "SECONDARY_ENGINE_ATTRIBUTE")
+}
+
+// Key parts inside an index column list (open..close are the
+// paren tokens): col_hex[(prefix)][ desc] joined by ,, a
+// functional part as expr:sha256:...[ desc].
+fn snap_index_parts(data: [u8], kinds: Vec<u64>,
+                    starts: Vec<u64>, ends: Vec<u64>,
+                    open: u64, close: u64, ctx: Ctx,
+                    tidx: u64) -> str {
+    let part_starts: Vec<u64> = []
+    let part_ends: Vec<u64> = []
+    let seg_a = open + 1
+    let depth: i64 = 0
+    let k = open + 1
+    while k < close {
+        if sym_is(data, kinds, starts, k, 40) { depth += 1 }
+        if sym_is(data, kinds, starts, k, 41) { depth -= 1 }
+        if depth == 0 && sym_is(data, kinds, starts, k, 44) {
+            part_starts.push(seg_a)
+            part_ends.push(k)
+            seg_a = k + 1
+        }
+        k += 1
+    }
+    part_starts.push(seg_a)
+    part_ends.push(close)
+    let out = ""
+    for pi in 0..part_starts.len() {
+        let pa = part_starts[pi]
+        let pb = part_ends[pi]
+        let f = next_m(kinds, pa, pb)
+        if f >= pb { continue }
+        if out != "" { out.push(",") }
+        // trailing ASC/DESC at part depth 0
+        let desc = false
+        let part_end = pb
+        let d2: i64 = 0
+        let last_m = pb
+        for t in pa..pb {
+            if sym_is(data, kinds, starts, t, 40) { d2 += 1 }
+            if sym_is(data, kinds, starts, t, 41) { d2 -= 1 }
+            if !is_trivia(kinds[t]) { last_m = t }
+        }
+        if last_m < pb && last_m > f
+            && (word_is(data, kinds, starts, ends, last_m, "DESC")
+                || word_is(data, kinds, starts, ends, last_m,
+                           "ASC")) {
+            desc = word_is(data, kinds, starts, ends, last_m,
+                           "DESC")
+            part_end = last_m
+        }
+        if sym_is(data, kinds, starts, f, 40) {
+            out.push("expr:sha256:")
+            out.push(snap_sha256_hex(snap_norm_tokens(
+                data, kinds, starts, ends, f, part_end)))
+        } else if is_ident(kinds, f) {
+            let nm = ident_text(data, kinds, starts, ends, f)
+            let (foundc, cidx) = find_col(ctx, tidx, nm.clone())
+            let canon = if foundc {
+                ctx.cols[cidx].name.clone()
+            } else { nm }
+            out.push(hex_of(std.bytes.of_str(canon)))
+            let nx = next_m(kinds, f + 1, part_end)
+            if nx < part_end
+                && sym_is(data, kinds, starts, nx, 40) {
+                let nn = next_m(kinds, nx + 1, part_end)
+                if nn < part_end && kinds[nn] == T_NUMBER {
+                    out.push("(")
+                    std.text.push_u64(mut out, parse_u64_text(
+                        ident_text(data, kinds, starts, ends, nn)))
+                    out.push(")")
+                }
+            }
+        } else {
+            out.push("expr:sha256:")
+            out.push(snap_sha256_hex(snap_norm_tokens(
+                data, kinds, starts, ends, f, part_end)))
+        }
+        if desc { out.push(" desc") }
+    }
+    out
+}
+
+// All UNIQUE/INDEX/FULLTEXT/SPATIAL descriptors of one
+// CREATE TABLE, declaration order, duplicates kept (Delta
+// diffs them as a multiset, so reordering alone is not a
+// change). Inline UNIQUE and serial included; PRIMARY KEY
+// excluded (the pk field carries it).
+fn snap_index_descriptors(data: [u8], kinds: Vec<u64>,
+                          starts: Vec<u64>, ends: Vec<u64>,
+                          seg_starts: Vec<u64>,
+                          seg_ends: Vec<u64>, ctx: Ctx,
+                          tidx: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for si in 0..seg_starts.len() {
+        let sa = seg_starts[si]
+        let sb = seg_ends[si]
+        let f = next_m(kinds, sa, sb)
+        if f >= sb { continue }
+        let is_col = is_ident(kinds, f)
+            && !(kinds[f] == T_WORD && is_constraint_word(
+                data, kinds, starts, ends, f))
+        if is_col {
+            let cname = ident_text(data, kinds, starts, ends, f)
+            let (foundc, cidx) = find_col(ctx, tidx, cname.clone())
+            let canon = if foundc {
+                ctx.cols[cidx].name.clone()
+            } else { cname.clone() }
+            let tpos = next_m(kinds, f + 1, sb)
+            if tpos < sb && word_is(data, kinds, starts, ends,
+                                    tpos, "SERIAL") {
+                let d = "unique:-:"
+                d.push(hex_of(std.bytes.of_str(canon.clone())))
+                out.push(d)
+            }
+            let depth: i64 = 0
+            let t = f + 1
+            while t < sb {
+                if sym_is(data, kinds, starts, t, 40) {
+                    depth += 1
+                }
+                if sym_is(data, kinds, starts, t, 41) {
+                    depth -= 1
+                }
+                if depth == 0 && word_is(data, kinds, starts,
+                                         ends, t, "UNIQUE") {
+                    let nx = next_m(kinds, t + 1, sb)
+                    if nx < sb && (word_is(data, kinds, starts,
+                                           ends, nx, "KEY")
+                        || word_is(data, kinds, starts, ends,
+                                   nx, "INDEX")) {
+                        nx = next_m(kinds, nx + 1, sb)
+                    }
+                    let name = "-"
+                    if nx < sb && is_ident(kinds, nx)
+                        && !snap_not_index_name(data, kinds,
+                                                starts, ends, nx) {
+                        name = hex_of(std.bytes.of_str(
+                            ident_text(data, kinds, starts,
+                                       ends, nx)))
+                    }
+                    let d = "unique:"
+                    d.push(name.clone())
+                    d.push(":")
+                    d.push(hex_of(std.bytes.of_str(canon.clone())))
+                    out.push(d)
+                }
+                t += 1
+            }
+            continue
+        }
+        // constraint/index segment
+        let seg_cname = ""
+        let pos = f
+        if word_is(data, kinds, starts, ends, pos, "CONSTRAINT") {
+            let cn = next_m(kinds, pos + 1, sb)
+            if cn < sb && is_ident(kinds, cn)
+                && !snap_not_index_name(data, kinds, starts,
+                                        ends, cn)
+                && !word_is(data, kinds, starts, ends, cn,
+                            "UNIQUE")
+                && !word_is(data, kinds, starts, ends, cn,
+                            "PRIMARY")
+                && !word_is(data, kinds, starts, ends, cn,
+                            "FOREIGN")
+                && !word_is(data, kinds, starts, ends, cn,
+                            "CHECK") {
+                seg_cname = ident_text(data, kinds, starts, ends,
+                                       cn)
+                pos = next_m(kinds, cn + 1, sb)
+            } else {
+                pos = next_m(kinds, pos + 1, sb)
+            }
+        }
+        if pos >= sb { continue }
+        let kind = ""
+        if word_is(data, kinds, starts, ends, pos, "UNIQUE") {
+            kind = "unique"
+            pos = next_m(kinds, pos + 1, sb)
+            if pos < sb && (word_is(data, kinds, starts, ends,
+                                    pos, "KEY")
+                || word_is(data, kinds, starts, ends, pos,
+                           "INDEX")) {
+                pos = next_m(kinds, pos + 1, sb)
+            }
+        } else if word_is(data, kinds, starts, ends, pos,
+                          "FULLTEXT")
+            || word_is(data, kinds, starts, ends, pos, "SPATIAL") {
+            kind = if word_is(data, kinds, starts, ends, pos,
+                              "FULLTEXT") {
+                "fulltext"
+            } else { "spatial" }
+            pos = next_m(kinds, pos + 1, sb)
+            if pos < sb && (word_is(data, kinds, starts, ends,
+                                    pos, "KEY")
+                || word_is(data, kinds, starts, ends, pos,
+                           "INDEX")) {
+                pos = next_m(kinds, pos + 1, sb)
+            }
+        } else if word_is(data, kinds, starts, ends, pos, "KEY")
+            || word_is(data, kinds, starts, ends, pos, "INDEX") {
+            kind = "index"
+            pos = next_m(kinds, pos + 1, sb)
+        } else {
+            continue
+        }
+        let name = "-"
+        if pos < sb && is_ident(kinds, pos)
+            && !snap_not_index_name(data, kinds, starts, ends,
+                                    pos) {
+            name = hex_of(std.bytes.of_str(
+                ident_text(data, kinds, starts, ends, pos)))
+            pos = next_m(kinds, pos + 1, sb)
+        } else if seg_cname != "" {
+            name = hex_of(std.bytes.of_str(seg_cname.clone()))
+        }
+        let using = ""
+        if pos < sb && word_is(data, kinds, starts, ends, pos,
+                               "USING") {
+            let nx = next_m(kinds, pos + 1, sb)
+            if nx < sb && is_ident(kinds, nx) {
+                using = lower_str(ident_text(data, kinds, starts,
+                                             ends, nx))
+                pos = next_m(kinds, nx + 1, sb)
+            }
+        }
+        if pos >= sb || !sym_is(data, kinds, starts, pos, 40) {
+            // index without a column list: keep a descriptor
+            // so its presence/absence still diffs
+            let d = kind.clone()
+            d.push(":")
+            d.push(name.clone())
+            d.push(":")
+            out.push(d)
+            continue
+        }
+        let close = snap_matching_paren(data, kinds, starts,
+                                        pos, sb)
+        let d = kind.clone()
+        d.push(":")
+        d.push(name.clone())
+        d.push(":")
+        d.push(snap_index_parts(data, kinds, starts, ends,
+                                pos, close, ctx, tidx))
+        // options after the column list: USING / visibility
+        // modelled, everything else fingerprinted as a whole
+        let opt_a: u64 = 0
+        let opt_b: u64 = 0
+        let invisible = false
+        let t = if close < sb { close + 1 } else { sb }
+        while t < sb {
+            if word_is(data, kinds, starts, ends, t, "USING") {
+                let nx = next_m(kinds, t + 1, sb)
+                if nx < sb && is_ident(kinds, nx) {
+                    using = lower_str(ident_text(
+                        data, kinds, starts, ends, nx))
+                    t = nx + 1
+                    continue
+                }
+            }
+            if word_is(data, kinds, starts, ends, t,
+                       "INVISIBLE") {
+                invisible = true
+                t += 1
+                continue
+            }
+            if word_is(data, kinds, starts, ends, t, "VISIBLE") {
+                t += 1
+                continue
+            }
+            if !is_trivia(kinds[t]) {
+                if opt_a == 0 { opt_a = t }
+                opt_b = t + 1
+            }
+            t += 1
+        }
+        if using != "" {
+            d.push(":using=")
+            d.push(using.clone())
+        }
+        if invisible { d.push(":invisible") }
+        if opt_a != 0 {
+            d.push(":options=sha256:")
+            d.push(snap_sha256_hex(snap_norm_tokens(
+                data, kinds, starts, ends, opt_a, opt_b)))
+        }
+        out.push(d)
+    }
+    out
 }
 
 fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
@@ -2479,8 +3268,29 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
         line.push(hex_of(std.bytes.of_str(
             ctx.cols[cols[i]].name.clone())))
         line.push(":")
+        // the column's own segment carries DEFAULT / enum
+        // members / AUTO_INCREMENT
+        let seg_a: u64 = 0
+        let seg_b: u64 = 0
+        let has_seg = false
+        for si in 0..seg_starts.len() {
+            let f = next_m(kinds, seg_starts[si], seg_ends[si])
+            if f < seg_ends[si] && is_ident(kinds, f)
+                && !(kinds[f] == T_WORD && is_constraint_word(
+                    data, kinds, starts, ends, f))
+                && str_eq_ci(ident_text(data, kinds, starts,
+                                        ends, f),
+                             ctx.cols[cols[i]].name.clone()) {
+                seg_a = seg_starts[si]
+                seg_b = seg_ends[si]
+                has_seg = true
+                break
+            }
+        }
         line.push(hex_of(std.bytes.of_str(
-            snapshot_type_desc(ctx, cols[i]))))
+            snapshot_type_desc(ctx, cols[i], data, kinds,
+                               starts, ends, seg_a, seg_b,
+                               has_seg))))
     }
     line.push("\t")
     let (uq_cols, uq_labels, _uq_prefixes) = unique_key_cols(
@@ -2534,6 +3344,18 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
             line.push(".")
             line.push(hex_of(std.bytes.of_str(
                 ctx.fk_ref_col[i].clone())))
+        }
+    }
+    line.push("\t")
+    let idxs = snap_index_descriptors(data, kinds, starts, ends,
+                                      seg_starts, seg_ends, ctx,
+                                      tidx)
+    if idxs.len() == 0 {
+        line.push("-")
+    } else {
+        for i in 0..idxs.len() {
+            if i > 0 { line.push(";") }
+            line.push(hex_of(std.bytes.of_str(idxs[i].clone())))
         }
     }
     line
@@ -4183,6 +5005,26 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     }
     ctx.pols[pi].count += 1
     if ctx.pols[pi].action == 0 {
+        if !ctx.pols[pi].leak_ok {
+            // v10: a transformed kept literal (mixed escapes,
+            // X'..', 0x..) is decoded with the --values decoder
+            // and searched against the raw originals after the
+            // raw-output search; plain literals already stand
+            // contiguous in the output
+            let vk = if kinds[vt] == T_STRING
+                || kinds[vt] == T_PREFIXED { 0 }
+                else if kinds[vt] == T_NUMBER
+                || sym_is(data, kinds, starts, vt, 43)
+                || sym_is(data, kinds, starts, vt, 45) { 1 }
+                else { 9 }
+            let (kstatus, kdec) = kept_decoded_value(
+                data[starts[vt]..ends[vend - 1]], vk)
+            if kstatus == 2 {
+                return (false, starts[vt],
+                    "undecodable kept value (closed)")
+            }
+            if kstatus == 1 { ctx.kept_decoded.push(kdec) }
+        }
         if ctx.pols[pi].leak_ok {
             // record the kept span as an identity replacement
             // so the leak search skips matches inside it (the
@@ -5167,10 +6009,17 @@ fn boundary_ok_mem(hay: [u8], start: u64, end: u64) -> bool {
 // the message names column + count, never the value.
 fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                      pis0: Vec<u64>, span_starts: Vec<u64>,
-                     span_ends: Vec<u64>, pols: Vec<Pol>)
+                     span_ends: Vec<u64>, pols: Vec<Pol>,
+                     decoded: bool)
         -> (bool, str) {
     // expand each whole original to its canonical escaped
-    // forms (v9), deduped per original by lower-case hash
+    // forms (v9), deduped per original by lower-case hash.
+    // Decoded mode (v10): haystack is decoded kept values, so
+    // only the raw original is searched -- an escaped-form
+    // needle matching decoded text would false-refuse a kept
+    // literal backslash-n against a newline original -- and
+    // spans are kept-value spans a match must lie inside,
+    // not replacement spans to skip.
     let needles: Vec<Vec<u8>> = []
     let pis: Vec<u64> = []
     for ni in 0..needles0.len() {
@@ -5178,7 +6027,8 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         seen_hashes.push(lower_hash_of(needles0[ni]))
         needles.push(needles0[ni].clone())
         pis.push(if ni < pis0.len() { pis0[ni] } else { 0 })
-        let modes = needle_form_modes(needles0[ni])
+        let modes = if decoded { [] }
+                    else { needle_form_modes(needles0[ni]) }
         for mi in 0..modes.len() {
             let form = needle_escape_form(needles0[ni], modes[mi])
             if form.len() < 4 { continue }
@@ -5227,7 +6077,8 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                 }
                 if span_starts[si] > mend { break }
             }
-            if in_span { continue }
+            if decoded && !in_span { continue }
+            if !decoded && in_span { continue }
             if mlen < 8 && !boundary_ok_mem(out, mstart, mend) {
                 continue
             }
@@ -5235,7 +6086,11 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
             leaks += 1
         }
         if leaks > 0 {
-            let msg = "masked original still present in output: column "
+            let msg = if decoded {
+                "masked original still present in decoded kept value: column "
+            } else {
+                "masked original still present in output: column "
+            }
             if first_pi < pols.len() {
                 msg.push(col_label(pols[first_pi].db.clone(),
                                    pols[first_pi].table.clone(),
@@ -5278,6 +6133,7 @@ fn policy_summary(ctx: Ctx) -> str {
         summary.push(" not production-safe)\n")
         summary.push("leak_search short4-7=word-boundary")
         summary.push(" long8+=substring spans=replacement+leak-ok")
+        summary.push(" decoded-kept=transformed-values raw-needles")
         summary.push(" too_short_not_searched=counted per column\n")
     }
     for pi in 0..ctx.pols.len() {
@@ -5400,7 +6256,8 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         db_names: [], db_cs: [], db_coll: [],
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
-        needles: [], needle_pis: [], key: key.clone(),
+        needles: [], needle_pis: [], kept_decoded: [],
+        key: key.clone(),
         snapshot: false, snap_lines: [], fk_grp: []
     }
     let (oka, posa, erra) = analyze(data, kinds, starts, ends, mut ctx)
@@ -5457,9 +6314,30 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
     // anywhere else refuses the whole run
     let (clean, leak_msg) = leak_check_memory(
         out, ctx.needles, ctx.needle_pis, out_span_starts,
-        out_span_ends, ctx.pols)
+        out_span_ends, ctx.pols, false)
     if !clean {
         return (false, 0, leak_msg, stats, [], "")
+    }
+    // v10 decoded kept-value search: transformed kept literals
+    // concatenated with a 0 separator, one span per value
+    if ctx.kept_decoded.len() > 0 {
+        let hay: Vec<u8> = []
+        let kstarts: Vec<u64> = []
+        let kends: Vec<u64> = []
+        for ki in 0..ctx.kept_decoded.len() {
+            kstarts.push(hay.len())
+            for k in 0..ctx.kept_decoded[ki].len() {
+                hay.push(ctx.kept_decoded[ki][k])
+            }
+            kends.push(hay.len())
+            hay.push(0)
+        }
+        let (clean2, leak_msg2) = leak_check_memory(
+            hay, ctx.needles, ctx.needle_pis, kstarts, kends,
+            ctx.pols, true)
+        if !clean2 {
+            return (false, 0, leak_msg2, stats, [], "")
+        }
     }
     let summary = policy_summary(ctx)
     (true, 0, "", stats, out, summary)
@@ -6144,6 +7022,55 @@ fn span_contains(pipe: Pipe, pos: u64, len: u64) -> bool
     found
 }
 
+// Is [pos, pos+len) fully inside one decoded kept value?
+// Same binary search over the kept-span file (v10).
+fn kept_contains(pipe: Pipe, pos: u64, len: u64) -> bool
+        needs { std.sys.Fs } {
+    if pipe.kept_values == 0 || pipe.kept_span_w.path == "" {
+        return false
+    }
+    let .Some(fd) = open_read(pipe.kept_span_w.path.clone()) else {
+        return false
+    }
+    let lo: u64 = 0
+    let hi = pipe.kept_values
+    let found = false
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let buf = std.bytes.Bytes.new()
+        let n = try { std.sys.Fs.read_at(fd, mid * 16, 16, mut buf)? }
+                catch { std.sys.IoError { .. } => 0 }
+        if n < 16 { break }
+        let v = buf.view_of()
+        let start = read_u64le(v, 0)
+        let slen = read_u64le(v, 8)
+        if pos + len <= start {
+            hi = mid
+        } else if pos >= start + slen {
+            lo = mid + 1
+        } else {
+            found = pos >= start && pos + len <= start + slen
+            break
+        }
+    }
+    close_quiet_fd(move fd)
+    found
+}
+
+// Match suppression for the long-needle join: raw scan skips
+// matches inside replacement/leak-ok spans; decoded scan
+// (v10) suppresses matches NOT inside one kept value (a
+// needle spanning the separator between two values is not
+// a leak in either).
+fn span_suppresses(pipe: Pipe, pos: u64, len: u64) -> bool
+        needs { std.sys.Fs } {
+    if pipe.scan_decoded {
+        !kept_contains(pipe, pos, len)
+    } else {
+        span_contains(pipe, pos, len)
+    }
+}
+
 // Create an empty spill/temp file exclusively, mode 0600
 // verified by stat; false (and the file removed) if it exists,
 // cannot be created, or the mode cannot be set/verified. Spill
@@ -6346,6 +7273,18 @@ struct Pipe {
     short_seen: std.Map<Vec<u8>, u64>, short_dedup_off: bool,
     pol_labels: Vec<str>, leak_span_skips: u64, debug_rss: bool,
     needle_w: Spill, short_w: Spill, pseudo_w: Spill,
+    // v10 decoded kept-value search: decoded transformed kept
+    // values spill to kept_w (0 separator per value, span
+    // record per value in kept_span_w); raw originals stage
+    // as a second needle set (raw_*) only when kept_values > 0;
+    // scan_decoded flips span logic to require-inside-kept
+    kept_w: Spill, kept_span_w: Spill,
+    kept_values: u64, kept_bytes: u64,
+    raw_mem: Vec<Vec<u8>>, raw_mem_pis: Vec<u64>,
+    raw_mem_bytes: u64, raw_spilled: bool,
+    raw_w: Spill, raw_short_w: Spill,
+    raw_short_seen: std.Map<Vec<u8>, u64>,
+    raw_short_dedup_off: bool, scan_decoded: bool,
     seed: str, counter: u64, work_dir: str,
     pend_starts: Vec<u64>, pend_ends: Vec<u64>, pend_text: Vec<str>,
     key_buf: std.bytes.Bytes, inner_pad: Vec<u8>, outer_pad: Vec<u8>,
@@ -6371,7 +7310,11 @@ fn pipe_fail(mut pipe: Pipe, pos: u64, msg: str) -> bool {
 // (Duet seq 803). count is non-overlapping matches found in
 // the scanned length class, capped at 100000.
 fn leak_fail(mut pipe: Pipe, pi: u64, count: u64) -> bool {
-    let msg = "masked original still present in output: column "
+    let msg = if pipe.scan_decoded {
+        "masked original still present in decoded kept value: column "
+    } else {
+        "masked original still present in output: column "
+    }
     if pi < pipe.pol_labels.len() {
         msg.push(pipe.pol_labels[pi].clone())
     }
@@ -6461,6 +7404,10 @@ fn pipe_spill_live(pipe: Pipe) -> u64 {
     live += spill_live(pipe.short_w)
     live += spill_live(pipe.pseudo_w)
     live += spill_live(pipe.span_w)
+    live += spill_live(pipe.kept_w)
+    live += spill_live(pipe.kept_span_w)
+    live += spill_live(pipe.raw_w)
+    live += spill_live(pipe.raw_short_w)
     live
 }
 
@@ -6514,24 +7461,45 @@ fn close_quiet_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
 // beyond that they spill (long needles to the Bloom/candidate
 // path, short to dedup + AC/Bloom). pi is the source policy
 // index for leak attribution.
-fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
+fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64,
+                    raw_set: bool) -> bool
         needs { std.sys.Fs } {
-    if orig.len() < 8 && !pipe.short_dedup_off {
+    // raw_set selects the v10 raw-only needle set (decoded
+    // kept-value search); otherwise the v9 raw+escaped set.
+    // Each set dedups short needles separately and spills
+    // past its own NEEDLE_AC_BYTES in-memory cap.
+    if orig.len() < 8
+        && !(if raw_set { pipe.raw_short_dedup_off }
+             else { pipe.short_dedup_off }) {
         // dedup short needles by lower-cased bytes: repeated
         // first names stage once however many rows carry them
         let key: Vec<u8> = []
         for k in 0..orig.len() { key.push(lower_byte(orig[k])) }
         let seen = try {
-            pipe.short_seen.index_of_slice(key[0..key.len()])?
+            if raw_set {
+                pipe.raw_short_seen.index_of_slice(
+                    key[0..key.len()])?
+            } else {
+                pipe.short_seen.index_of_slice(key[0..key.len()])?
+            }
             true
         } catch { std.NotFound { .. } => false }
         if seen { return true }
-        if pipe.short_seen.len() >= 32768 {
+        let seen_len = if raw_set { pipe.raw_short_seen.len() }
+                       else { pipe.short_seen.len() }
+        if seen_len >= 32768 {
             // cap reached: drop the map (bounded memory) and
             // spill duplicates from here on; the Bloom path
             // handles distinct short needles at scale
-            pipe.short_seen = std.Map.new<Vec<u8>, u64>()
-            pipe.short_dedup_off = true
+            if raw_set {
+                pipe.raw_short_seen = std.Map.new<Vec<u8>, u64>()
+                pipe.raw_short_dedup_off = true
+            } else {
+                pipe.short_seen = std.Map.new<Vec<u8>, u64>()
+                pipe.short_dedup_off = true
+            }
+        } else if raw_set {
+            let _i = pipe.raw_short_seen.insert(move key, pi)
         } else {
             let _i = pipe.short_seen.insert(move key, pi)
         }
@@ -6540,40 +7508,80 @@ fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
         let live = pipe.disk_base + spill_live(pipe.needle_w)
             + spill_live(pipe.short_w)
             + spill_live(pipe.pseudo_w)
+            + spill_live(pipe.raw_w)
+            + spill_live(pipe.raw_short_w)
+            + spill_live(pipe.kept_w)
         if !disk_reserve(mut pipe, live, orig.len() + 18) {
             return false
         }
     }
-    pipe.needle_total += orig.len()
-    if !pipe.needle_spilled
-        && pipe.needle_mem_bytes + orig.len() <= NEEDLE_AC_BYTES {
-        pipe.needle_mem_bytes += orig.len()
+    if !raw_set { pipe.needle_total += orig.len() }
+    let spilled = if raw_set { pipe.raw_spilled }
+                  else { pipe.needle_spilled }
+    let mem_bytes = if raw_set { pipe.raw_mem_bytes }
+                    else { pipe.needle_mem_bytes }
+    if !spilled && mem_bytes + orig.len() <= NEEDLE_AC_BYTES {
         let copy: Vec<u8> = []
         for k in 0..orig.len() { copy.push(orig[k]) }
-        pipe.needle_mem.push(copy)
-        pipe.needle_mem_pis.push(pi)
+        if raw_set {
+            pipe.raw_mem_bytes += orig.len()
+            pipe.raw_mem.push(copy)
+            pipe.raw_mem_pis.push(pi)
+        } else {
+            pipe.needle_mem_bytes += orig.len()
+            pipe.needle_mem.push(copy)
+            pipe.needle_mem_pis.push(pi)
+        }
         return true
     }
-    if !pipe.needle_spilled {
-        pipe.needle_spilled = true
-        for i in 0..pipe.needle_mem.len() {
-            let old = pipe.needle_mem[i].clone()
-            let old_pi = pipe.needle_mem_pis[i]
+    if !spilled {
+        if raw_set { pipe.raw_spilled = true }
+        else { pipe.needle_spilled = true }
+        let old_mem = if raw_set { pipe.raw_mem.clone() }
+                      else { pipe.needle_mem.clone() }
+        let old_pis = if raw_set { pipe.raw_mem_pis.clone() }
+                      else { pipe.needle_mem_pis.clone() }
+        for i in 0..old_mem.len() {
+            let old = old_mem[i].clone()
             if old.len() >= 8 {
-                spill_record(mut pipe.needle_w, 0, 2, old[0..0],
-                             old, old[0..0], old_pi)
+                if raw_set {
+                    spill_record(mut pipe.raw_w, 0, 2, old[0..0],
+                                 old, old[0..0], old_pis[i])
+                } else {
+                    spill_record(mut pipe.needle_w, 0, 2,
+                                 old[0..0], old, old[0..0],
+                                 old_pis[i])
+                }
+            } else if raw_set {
+                spill_record(mut pipe.raw_short_w, 0, 2,
+                             old[0..0], old, old[0..0],
+                             old_pis[i])
             } else {
                 spill_record(mut pipe.short_w, 0, 2, old[0..0],
-                             old, old[0..0], old_pi)
+                             old, old[0..0], old_pis[i])
             }
         }
-        pipe.needle_mem.clear()
-        pipe.needle_mem_pis.clear()
-        pipe.needle_mem_bytes = 0
+        if raw_set {
+            pipe.raw_mem.clear()
+            pipe.raw_mem_pis.clear()
+            pipe.raw_mem_bytes = 0
+        } else {
+            pipe.needle_mem.clear()
+            pipe.needle_mem_pis.clear()
+            pipe.needle_mem_bytes = 0
+        }
     }
     if orig.len() >= 8 {
-        spill_record(mut pipe.needle_w, 0, 2, orig[0..0], orig,
-                     orig[0..0], pi)
+        if raw_set {
+            spill_record(mut pipe.raw_w, 0, 2, orig[0..0], orig,
+                         orig[0..0], pi)
+        } else {
+            spill_record(mut pipe.needle_w, 0, 2, orig[0..0],
+                         orig, orig[0..0], pi)
+        }
+    } else if raw_set {
+        spill_record(mut pipe.raw_short_w, 0, 2, orig[0..0],
+                     orig, orig[0..0], pi)
     } else {
         spill_record(mut pipe.short_w, 0, 2, orig[0..0], orig,
                      orig[0..0], pi)
@@ -6587,7 +7595,18 @@ fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
 // value with no special bytes is exactly the v8 behaviour.
 fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
         needs { std.sys.Fs } {
-    if !stage_one_needle(mut pipe, orig, pi) { return false }
+    if !stage_one_needle(mut pipe, orig, pi, false) {
+        return false
+    }
+    // v10: the raw form also stages in the raw-only set the
+    // decoded kept-value search uses -- but only when a
+    // transformed kept value was actually spilled, so plain
+    // dumps pay nothing for the second set. Escaped forms
+    // below stage only in the raw-output set.
+    if pipe.kept_values > 0
+        && !stage_one_needle(mut pipe, orig, pi, true) {
+        return false
+    }
     let modes = needle_form_modes(orig)
     if modes.len() == 0 { return true }
     let seen_hashes: Vec<Vec<u8>> = []
@@ -6602,7 +7621,9 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
         }
         if dup { continue }
         seen_hashes.push(h)
-        if !stage_one_needle(mut pipe, form, pi) { return false }
+        if !stage_one_needle(mut pipe, form, pi, false) {
+            return false
+        }
     }
     true
 }
@@ -6742,7 +7763,10 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
             if !disk_observe(mut pipe, pipe.disk_base
                              + spill_live(pipe.needle_w)
                              + spill_live(pipe.short_w)
-                             + spill_live(pipe.pseudo_w)) {
+                             + spill_live(pipe.pseudo_w)
+                             + spill_live(pipe.raw_w)
+                             + spill_live(pipe.raw_short_w)
+                             + spill_live(pipe.kept_w)) {
                 ok = false
                 break
             }
@@ -6750,7 +7774,8 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
     }
     close_quiet_fd(move fd)
     if pipe.needle_w.failed || pipe.short_w.failed
-        || pipe.pseudo_w.failed {
+        || pipe.pseudo_w.failed || pipe.raw_w.failed
+        || pipe.raw_short_w.failed {
         return pipe_fail(mut pipe, 0, "cannot write spill file (closed)")
     }
     ok
@@ -7034,7 +8059,10 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
         }
         // sequential span cursor (matches arrive in increasing
         // end position within one length class)
-        let .Some(span_fd) = open_read(pipe.span_w.path.clone())
+        let span_path = if pipe.scan_decoded {
+            pipe.kept_span_w.path.clone()
+        } else { pipe.span_w.path.clone() }
+        let .Some(span_fd) = open_read(span_path)
         else {
             close_quiet_fd(move fd)
             return pipe_fail(mut pipe, 0,
@@ -7043,7 +8071,9 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
         let span_buf = std.bytes.Bytes.new()
         let span_file_pos: u64 = 0
         let span_off: u64 = 0
-        let span_eof = pipe.span_count == 0
+        let span_eof = if pipe.scan_decoded {
+            pipe.kept_values == 0
+        } else { pipe.span_count == 0 }
         let cur_start: u64 = 0
         let cur_end: u64 = 0
         let has_cur = false
@@ -7101,8 +8131,14 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                     span_off += 16
                     has_cur = true
                 }
-                if has_cur && match_start >= cur_start
-                    && match_end <= cur_end {
+                let in_span = has_cur && match_start >= cur_start
+                    && match_end <= cur_end
+                if pipe.scan_decoded && !in_span {
+                    // crossing the separator between two kept
+                    // values: not inside either, not a leak
+                    continue
+                }
+                if !pipe.scan_decoded && in_span {
                     pipe.leak_span_skips += 1
                     continue
                 }
@@ -7133,15 +8169,16 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
 // candidate path (one output pass) replaces the old
 // batches-times-output rescan, which was quadratic in
 // distinct short values (2M 5-char codes: ~100 s, v7).
-fn leak_short_batches(mut pipe: Pipe, out_path: str) -> bool
+fn leak_short_batches(mut pipe: Pipe, out_path: str,
+                      short_path: str) -> bool
         needs { std.sys.Fs, std.sys.Stdio } {
-    let (_ok, short_size) = file_size(pipe.short_w.path.clone())
+    let (_ok, short_size) = file_size(short_path.clone())
     if short_size == 0 { return true }
     if short_size > 524288 {
-        return leak_bloom_file(mut pipe, pipe.short_w.path.clone(),
+        return leak_bloom_file(mut pipe, short_path,
                                out_path, 4)
     }
-    let .Some(fd) = open_read(pipe.short_w.path.clone()) else {
+    let .Some(fd) = open_read(short_path) else {
         return pipe_fail(mut pipe, 0, "cannot read spill file (closed)")
     }
     let sr = sreader_new()
@@ -7381,7 +8418,10 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
     let (_okout, out_len) = file_size(out_path.clone())
     let leaks: u64 = 0
     let first_pi: u64 = 0
-    let .Some(span_fd) = open_read(pipe.span_w.path.clone()) else {
+    let span_path = if pipe.scan_decoded {
+        pipe.kept_span_w.path.clone()
+    } else { pipe.span_w.path.clone() }
+    let .Some(span_fd) = open_read(span_path) else {
         close_quiet_fd(move out_fd)
         return pipe_fail(mut pipe, 0,
                          "cannot read spill file (closed)")
@@ -7392,7 +8432,9 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
         let span_buf = std.bytes.Bytes.new()
         let span_file_pos: u64 = 0
         let span_off: u64 = 0
-        let span_eof = pipe.span_count == 0
+        let span_eof = if pipe.scan_decoded {
+            pipe.kept_values == 0
+        } else { pipe.span_count == 0 }
         let cur_start: u64 = 0
         let cur_end: u64 = 0
         let has_cur = false
@@ -7554,8 +8596,11 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                             continue
                         }
                         let mpi = short_pis[idx_opt]
-                        if has_cur && pos_c >= cur_start
-                            && pos_c + mlen <= cur_end {
+                        let in_span = has_cur && pos_c >= cur_start
+                            && pos_c + mlen <= cur_end
+                        if pipe.scan_decoded && !in_span {
+                            // spans two kept values: not a leak
+                        } else if !pipe.scan_decoded && in_span {
                             pipe.leak_span_skips += 1
                         } else if boundary_ok_file(
                                 out_fd, pos_c, pos_c + mlen,
@@ -7621,8 +8666,11 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         span_off += 16
                         has_cur = true
                     }
-                    if has_cur && pos_c >= cur_start
-                        && pos_c + recs[j].olen <= cur_end {
+                    let in_span = has_cur && pos_c >= cur_start
+                        && pos_c + recs[j].olen <= cur_end
+                    if pipe.scan_decoded && !in_span {
+                        // spans two kept values: not a leak
+                    } else if !pipe.scan_decoded && in_span {
                         pipe.leak_span_skips += 1
                     } else if recs[j].olen >= 8
                         || boundary_ok_file(out_fd, pos_c,
@@ -7784,9 +8832,11 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                         && output_matches_hash(
                             out_fd, pos_c, huge[j].olen,
                             huge[j].hash.clone()) {
-                        if span_contains(pipe, pos_c,
+                        if span_suppresses(pipe, pos_c,
                                          huge[j].olen) {
-                            pipe.leak_span_skips += 1
+                            if !pipe.scan_decoded {
+                                pipe.leak_span_skips += 1
+                            }
                         } else {
                             if leaks == 0 {
                                 first_pi = huge[j].pi
@@ -7936,8 +8986,10 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
             for gj in 0..groups[idx_opt].len() {
                 let rec = recs[groups[idx_opt][gj]]
                 if output_matches(out_fd, pos_c, rec.orig.clone()) {
-                    if span_contains(pipe, pos_c, mlen) {
-                        pipe.leak_span_skips += 1
+                    if span_suppresses(pipe, pos_c, mlen) {
+                        if !pipe.scan_decoded {
+                            pipe.leak_span_skips += 1
+                        }
                     } else {
                         if leaks == 0 { first_pi = rec.pi }
                         leaks += 1
@@ -7987,8 +9039,14 @@ fn stage2_mask(mut pipe: Pipe, mut ctx: Ctx, out_temp_path: str,
     spill_flush(mut pipe.pseudo_w)
     spill_flush(mut pipe.needle_w)
     spill_flush(mut pipe.short_w)
+    spill_flush(mut pipe.raw_w)
+    spill_flush(mut pipe.raw_short_w)
+    spill_flush(mut pipe.kept_w)
+    spill_flush(mut pipe.kept_span_w)
     if pipe.pseudo_w.failed || pipe.needle_w.failed
-        || pipe.short_w.failed {
+        || pipe.short_w.failed || pipe.raw_w.failed
+        || pipe.raw_short_w.failed || pipe.kept_w.failed
+        || pipe.kept_span_w.failed {
         return pipe_fail(mut pipe, 0, "cannot write spill file (closed)")
     }
     if !disk_observe_files(mut pipe, out_temp_path.clone()) {
@@ -8011,21 +9069,50 @@ fn stage2_mask(mut pipe: Pipe, mut ctx: Ctx, out_temp_path: str,
         return false
     }
     debug_rss(pipe, "collision_done")
-    // whole-output leak search
+    // whole-output leak search (raw + canonical escaped forms)
     if !pipe.needle_spilled {
-        let ok_ac = ac_scan_output(pipe.needle_mem,
-                                   pipe.needle_mem_pis,
-                                   out_temp_path, mut pipe)
-        debug_rss(pipe, "leak_done")
-        return ok_ac
+        if !ac_scan_output(pipe.needle_mem,
+                           pipe.needle_mem_pis,
+                           out_temp_path.clone(), mut pipe) {
+            return false
+        }
+    } else {
+        if !leak_long_needles(mut pipe,
+                              pipe.needle_w.path.clone(),
+                              out_temp_path.clone()) {
+            return false
+        }
+        if !leak_short_batches(mut pipe, out_temp_path.clone(),
+                               pipe.short_w.path.clone()) {
+            return false
+        }
     }
-    if !leak_long_needles(mut pipe, pipe.needle_w.path.clone(),
-                          out_temp_path.clone()) {
+    debug_rss(pipe, "leak_done")
+    // v10 decoded kept-value search: same machinery over the
+    // decoded haystack file, raw needles only, span logic
+    // inverted (match must lie inside one kept value). Only
+    // runs when a transformed kept value was spilled.
+    if pipe.kept_values == 0 { return true }
+    pipe.scan_decoded = true
+    let kept_path = pipe.kept_w.path.clone()
+    if !pipe.raw_spilled {
+        let ok_dec = ac_scan_output(pipe.raw_mem,
+                                    pipe.raw_mem_pis,
+                                    kept_path, mut pipe)
+        pipe.scan_decoded = false
+        debug_rss(pipe, "decoded_leak_done")
+        return ok_dec
+    }
+    if !leak_long_needles(mut pipe, pipe.raw_w.path.clone(),
+                          kept_path.clone()) {
+        pipe.scan_decoded = false
         return false
     }
-    let ok_short = leak_short_batches(mut pipe, out_temp_path)
-    debug_rss(pipe, "leak_done")
-    ok_short
+    let ok_dec_short = leak_short_batches(
+        mut pipe, kept_path, pipe.raw_short_w.path.clone())
+    pipe.scan_decoded = false
+    debug_rss(pipe, "decoded_leak_done")
+    ok_dec_short
 }
 
 // ---- streaming value handling ----
@@ -8216,34 +9303,7 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 && (raw[1] == 120 || raw[1] == 88
                     || raw[1] == 98 || raw[1] == 66)
             if is_hexlit {
-                let dec: Vec<u8> = []
-                if raw[1] == 120 || raw[1] == 88 {
-                    let i = 2
-                    if (raw.len() - 2) % 2 == 1 {
-                        dec.push(hex_val(raw[i]).to_u8())
-                        i += 1
-                    }
-                    while i + 1 < raw.len() {
-                        dec.push((hex_val(raw[i]) * 16
-                            + hex_val(raw[i + 1])).to_u8())
-                        i += 2
-                    }
-                } else {
-                    let nbits = raw.len() - 2
-                    let first = if nbits % 8 == 0 { 8 }
-                                else { nbits % 8 }
-                    let i = 2
-                    let take = first
-                    while i < raw.len() {
-                        let cur: u64 = 0
-                        for _j in 0..take {
-                            cur = cur * 2 + (raw[i] - 48).to_u64()
-                            i += 1
-                        }
-                        dec.push(cur.to_u8())
-                        take = 8
-                    }
-                }
+                let dec = decode_hex_number(raw)
                 out_write_str(mut out, fd_out, "bytes\t")
                 out_write_hex(mut out, fd_out, dec)
             } else {
@@ -8294,6 +9354,38 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
         // 'NULL' and from JSON null, masked below. A leak-ok
         // kept value records its span so needle matches inside
         // it are suppressed by name (v7).
+        if plan.action == 0 && !plan.leak_ok && vkind != 2 {
+            // v10: decode a transformed kept literal (mixed
+            // escapes, X'..'/B'..', unsigned 0x../0b..) with
+            // the --values decoder and spill the decoded bytes
+            // for the stage-2 raw-needle search; plain literals
+            // already stand contiguous in the raw output.
+            // One value at a time (token-capped), spill is
+            // disk-budget counted via pipe_spill_live.
+            let (kstatus, kdec) = kept_decoded_value(vbytes,
+                                                     vkind)
+            if kstatus == 2 {
+                return pipe_fail(mut pipe, vpos,
+                    "undecodable kept value (closed)")
+            }
+            if kstatus == 1 {
+                let rec: Vec<u8> = []
+                push_u64le(mut rec, pipe.kept_bytes
+                           + pipe.kept_values)
+                push_u64le(mut rec, kdec.len())
+                spill_write(mut pipe.kept_span_w, rec)
+                spill_write(mut pipe.kept_w, kdec)
+                let sep: [u8; 1] = [0]
+                spill_write(mut pipe.kept_w, sep[0..1])
+                if pipe.kept_w.failed
+                    || pipe.kept_span_w.failed {
+                    return pipe_fail(mut pipe, vpos,
+                        "cannot write spill file (closed)")
+                }
+                pipe.kept_values += 1
+                pipe.kept_bytes += kdec.len()
+            }
+        }
         if plan.action == 0 && plan.leak_ok && vkind != 2 {
             if collect_repl {
                 let raw = (try std.text.from_utf8_slice(
@@ -9678,6 +10770,13 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         leak_span_skips: 0, debug_rss: debug_rss_flag,
         needle_w: spill_new(""), short_w: spill_new(""),
         pseudo_w: spill_new(""),
+        kept_w: spill_new(""), kept_span_w: spill_new(""),
+        kept_values: 0, kept_bytes: 0,
+        raw_mem: [], raw_mem_pis: [], raw_mem_bytes: 0,
+        raw_spilled: false,
+        raw_w: spill_new(""), raw_short_w: spill_new(""),
+        raw_short_seen: std.Map.new<Vec<u8>, u64>(),
+        raw_short_dedup_off: false, scan_decoded: false,
         seed: seed.clone(), counter: 0,
         work_dir: work_dir.clone(),
         pend_starts: [], pend_ends: [], pend_text: [],
@@ -9729,6 +10828,30 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         }
         pipe.cleanup.push(span_path.clone())
         pipe.span_w = spill_new(span_path)
+        // v10 decoded kept haystack + spans + raw needle set,
+        // same private 0600 spill discipline
+        let kept_path = work_dir.clone()
+        kept_path.push("/kept")
+        let kept_span_path = work_dir.clone()
+        kept_span_path.push("/keptspan")
+        let raw_path = work_dir.clone()
+        raw_path.push("/rawneedle")
+        let raw_short_path = work_dir.clone()
+        raw_short_path.push("/rawshort")
+        if !create_exclusive(kept_path.clone())
+            || !create_exclusive(kept_span_path.clone())
+            || !create_exclusive(raw_path.clone())
+            || !create_exclusive(raw_short_path.clone()) {
+            setup_ok = false
+        }
+        pipe.cleanup.push(kept_path.clone())
+        pipe.cleanup.push(kept_span_path.clone())
+        pipe.cleanup.push(raw_path.clone())
+        pipe.cleanup.push(raw_short_path.clone())
+        pipe.kept_w = spill_new(kept_path)
+        pipe.kept_span_w = spill_new(kept_span_path)
+        pipe.raw_w = spill_new(raw_path)
+        pipe.raw_short_w = spill_new(raw_short_path)
     }
     let ctx = Ctx {
         mode: if mode == 2 || mode == 3 { mode } else { 0 },
@@ -9742,7 +10865,8 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         db_names: [], db_cs: [], db_coll: [],
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
-        needles: [], needle_pis: [], key: key.clone(),
+        needles: [], needle_pis: [], kept_decoded: [],
+        key: key.clone(),
         snapshot: snapshot, snap_lines: [], fk_grp: []
     }
     let reader = reader_new()
@@ -9765,7 +10889,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     } else if ok {
         if snapshot {
             out_write_str(mut out, fd_out,
-                "!blood-delta-stream\t2\tblood-mask\t9\n")
+                "!blood-delta-stream\t3\tblood-mask\t9\n")
             if out.failed {
                 ok = pipe_fail(mut pipe, 0,
                                "cannot write output (closed)")
@@ -9810,7 +10934,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         }
     }
     if ok && snapshot {
-        // Completion receipt (Delta v2): the stream is only
+        // Completion receipt (Delta v3): the stream is only
         // committed with this final line, digesting every byte
         // before it plus the input dump, so a truncated or
         // spliced stream refuses in Delta instead of reading
@@ -9821,7 +10945,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
             ok = pipe_fail(mut pipe, 0,
                            "cannot digest snapshot stream (closed)")
         } else {
-            let receipt = "!receipt\t2\tparser=blood-mask/9\tinput_sha256="
+            let receipt = "!receipt\t3\tparser=blood-mask/9\tinput_sha256="
             receipt.push(input_hex)
             receipt.push("\tstream_sha256=")
             receipt.push(stream_hex)
@@ -9960,6 +11084,12 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                 std.text.push_u64(mut lmsg, pipe.leak_span_skips)
                 lmsg.push(" (matches inside replacement or leak-ok kept spans)")
                 std.sys.Stdio.eprintln(lmsg)
+                let kmsg = "decoded_kept_values="
+                std.text.push_u64(mut kmsg, pipe.kept_values)
+                kmsg.push(" decoded_kept_bytes=")
+                std.text.push_u64(mut kmsg, pipe.kept_bytes)
+                kmsg.push(" (transformed kept literals decoded and searched against raw originals; plain kept literals are covered by the raw-output search)")
+                std.sys.Stdio.eprintln(kmsg)
             }
             if mode == 4 {
                 let msg = "ok tokens="
@@ -10010,7 +11140,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: mask [--chunk N|--split K] IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --check IN.sql")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --values IN.sql")
-    std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v2 stream: schema lines + typed values + completion receipt)")
+    std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v3 stream: schema lines incl. defaults/indexes/enum/set/auto_increment + typed values + completion receipt)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --lex-only IN.sql   (lexer profile probe)")
     std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
@@ -10024,7 +11154,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("policy: keep [leak-ok] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
-    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw + canonical escaped forms), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, hex/binary kept values are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
+    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML/JSON-inner mixed encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
     std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); leak-ok switches the search off for that whole kept column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")
@@ -10131,7 +11261,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         ai += 1
     }
     let mode: u64 = 0 // 0 round-trip, 1 check, 2 values, 3 mask, 4 lex-only
-    let snapshot = false // --snapshot: mode 2 + Delta v2 stream
+    let snapshot = false // --snapshot: mode 2 + Delta v3 stream
     let in_path = ""
     let out_path = ""
     let policy_path = ""

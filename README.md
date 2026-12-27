@@ -39,10 +39,20 @@ join partitioned by whole-needle hash (shared prefixes are
 neither quadratic nor one huge partition), refuses `mask`
 on a prefix-length PRIMARY/UNIQUE column at CREATE TABLE,
 and writes `--chunk`/`--split` output 0600 like normal mode.
+Round 10 closes the remaining kept-value encoding blind spot:
+a kept INSERT literal whose form transforms its bytes (mixed
+SQL escaping -- one quote `\'`, the next `''` -- `X'..'`/
+`B'..'`, unsigned `0x..`/`0b..`) is decoded with the `--values`
+decoder and the decoded kept values are searched against the
+raw masked originals, spilled to the private work directory
+under the same memory caps and disk budget; plain kept
+literals already stand contiguous in the raw output, so they
+need no second pass. The receipt counts
+`decoded_kept_values=`/`decoded_kept_bytes=`.
 HMAC-SHA256 is checked against RFC 4231 vectors and
 an independent Python computation, but Blood std.crypto is
 unaudited upstream: experimental, not production-safe.
-HMAC prefix stays blood-mask/v6, v6-v9 fakes join.
+HMAC prefix stays blood-mask/v6, v6-v10 fakes join.
 `--chunk`/`--split` keep the v2 in-memory pipeline as a
 split-invariance diagnostic (not for real dumps: in memory, no
 spill privacy or disk budget; output is still 0600).
@@ -71,6 +81,7 @@ python3 gate6.py                      # round 6: real server dumps/base36/namesp
 python3 gate7.py                      # round 7: memory phases/leak boundary+leak-ok/null+fixed/collation migration/key_id/comment
 python3 gate8.py                      # round 8: fixed/marker on PK/UNIQUE refuse, CHECK/FK-null receipt, Python HMAC
 python3 gate9.py                      # round 9: escaped/trailing-space leak, /*M! whitelist, spill names, shared-prefix join, prefix-unique, chunk 0600
+python3 gate10.py                     # round 10: decoded kept-value leak (mixed-escape + hex X'' kept note refuse, sentinel, scale RSS)
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 BLOOD_MASK_DEBUG_RSS=1 ./mask ...     # phase VmHWM to stderr
@@ -310,13 +321,24 @@ escaped backtick):
   from `Alice Example` -- standing in a kept column is not
   caught), in their raw form and in canonical escaped forms
   (SQL backslash escapes, doubled quotes, JSON escapes and
-  JSON-inside-SQL; a copy escaped in a mixed/non-canonical
-  way, or an original over 4 MiB in escaped form, may not be
-  caught), with the trimmed normalised form for pad-space
-  `_ci`. Hex/binary literals in kept columns are not decoded
-  (`X'..'`/`0x..` bytes spelling an original are not caught),
-  and non-ASCII case is not folded (`É` does not match `é`;
-  accents are never folded). Short originals (4-7 bytes) need
+  JSON-inside-SQL), with the trimmed normalised form for
+  pad-space `_ci`. Kept INSERT values are also searched
+  decoded: a transformed kept literal (mixed SQL escaping,
+  `X'..'`/`B'..'`, unsigned `0x..`/`0b..`, escaped
+  `_binary'...'`) is decoded with the `--values` decoder and
+  the decoded kept value is searched against the raw
+  originals only, so a mixed-escape or hex kept note spelling
+  an original refuses, while a decoded literal backslash-n
+  does not false-match a newline original; a match must lie
+  inside one kept value, and `keep leak-ok` columns are
+  excluded by name. An odd-length `X'..'` kept literal
+  refuses undecodable, as `--values` does. Still not decoded:
+  comment/DDL/header copies (searched raw/canonical only;
+  an original over 4 MiB in escaped form there may not be
+  caught), percent/HTML encodings, and mixed escaping inside
+  a kept JSON value's inner JSON layer (canonical JSON forms
+  are searched in the raw output); non-ASCII case is not folded
+  (`É` does not match `é`; accents are never folded). Short originals (4-7 bytes) need
   a word boundary (masked `Rose` with kept city `Rosemont`
   passes; kept note `call Rose` refuses); long originals
   (>=8 bytes) match anywhere. A short original embedded in a
