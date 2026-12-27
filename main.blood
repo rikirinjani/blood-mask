@@ -1,6 +1,26 @@
 namespace mask
 
-// blood-mask v16 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v17 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v17 (external review): the masked+kept part of the disk
+// preflight estimate is 12x input, not 3x. Live temp+spill
+// scales with the number of values (fixed-size distinct /
+// needle / span records per value), not with input bytes, so
+// clean short-row dumps refused on the default budget: 1M
+// rows of short varchar id/email/phone/city plus a distinct
+// kept note (55 MB in) peaked ~765 MB against a ~705 MB
+// default, the same shape with an 8/9-byte NULL note (53 MB)
+// ~757 MB against ~687 MB, and 1M accented rows with a kept
+// JSON column (107 MB) ~1619 MB against ~1170 MB; the 8M-row
+// four-column shape sat at 99% of its default. 10x in place
+// of 3x still left a 4M-row accented shape at ~94% of the
+// default, so 12x. Only the keep+non-keep term changes:
+// copy/values/snapshot estimates and the explicit
+// --disk-budget semantics are unchanged -- an explicit budget
+// below the estimate still refuses preflight (nothing
+// created; snapshot excepted, where it is a live cap), so
+// raising the estimate also raises that bar; a budget at or
+// above the estimate is still enforced live at checkpoints.
+// HMAC prefix stays blood-mask/v6.
 // v16 (external review): a short original after a JSON escape
 // in kept text that is not a whole valid JSON document --
 // log prefix, JSON-lines, truncated JSON, payload={...}, a
@@ -13455,10 +13475,22 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         // second search, the second (raw-only) originals
         // needle set beside the raw+escaped set, and the
         // 24-byte span record per replaced / leak-ok /
-        // decoded-kept value -- together 3x input, uncapped
-        // (v13; the 192 MiB cap refused clean ~4M-row dumps),
-        // only when the policy has both keep and non-keep
-        // columns (no kept values, no decoded/second set).
+        // decoded-kept value -- uncapped (v13; the 192 MiB
+        // cap refused clean ~4M-row dumps), only when the
+        // policy has both keep and non-keep columns (no kept
+        // values, no decoded/second set). v17: that term is
+        // 12x input, not the v13 3x -- live spill scales with
+        // the value count, not input bytes, so clean
+        // short-row dumps (1M short varchar rows + kept note,
+        // 55 MB in, ~765 MB peak vs ~705 MB default; 1M
+        // accented + kept JSON, 107 MB, ~1619 MB vs ~1170 MB;
+        // 8M four-column at 99% of default) refused on the
+        // default budget. 10x still left 4M accented rows at
+        // ~94% of default, hence 12x. The estimate stays a
+        // heuristic: extreme shapes past it refuse closed
+        // naming --disk-budget, and an explicit budget below
+        // the estimate still refuses preflight (snapshot
+        // excepted), so this also raises that bar.
         // Per-source needle duplication (the same original
         // staged once per source column so a scoped allowance
         // cannot hide another source) is counted only when a
@@ -13479,11 +13511,11 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
             + (if 6 * in_size < 201326592 { 6 * in_size }
                else { 201326592 })
         if has_keep && has_nonkeep {
-            // v13: uncapped -- decoded kept values, the
-            // second needle set and span records scale with
-            // input; the 192 MiB cap made clean ~4M-row
-            // dumps refuse on the default budget
-            est += 3 * in_size
+            // v13 uncapped, v17 12x: decoded kept values,
+            // the second needle set and span records scale
+            // with the value count; short-row dumps spill
+            // far more per input byte than 3x allowed
+            est += 12 * in_size
         }
         if has_scoped {
             est += if 2 * in_size < 134217728 {

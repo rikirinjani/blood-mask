@@ -235,7 +235,7 @@ def main():
     m = re.search(rb"preflight estimate (\d+)", r.stderr)
     in_size = 100 * 1024 * 1024
     want = (6 * in_size + 8388608
-            + min(6 * in_size, 201326592) + 3 * in_size)
+            + min(6 * in_size, 201326592) + 12 * in_size)  # v17
     check("disk estimate decoded part uncapped (100 MiB)",
           r.returncode == 2 and m
           and int(m.group(1)) == want,

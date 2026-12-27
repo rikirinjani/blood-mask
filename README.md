@@ -112,6 +112,7 @@ python3 gate13.py                     # disk double-count 1.1-1.4M rows, trailin
 python3 gate14.py                     # JSON member names, kept TEXT JSON object/array decoding, scoped independence, Bloom cap
 python3 gate15.py                     # ASCII-only JSON needle (nested/JSON-lines/truncated/log-prefix), hit=member_name|value, snapshot view/trigger surrounding lines
 python3 gate16.py                     # whole-text JSON unescape (log/JSON-lines/truncated/JSON-in-JSON/form, short+accented), iterative JSON depth 99/100/101/500 + json_depth_over_limit receipt
+python3 gate17.py                     # disk estimate 12x masked+kept term, 1M short-row + 1M accented/kept-JSON default budget, explicit-budget semantics, escaped-copy shapes
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
@@ -637,13 +638,20 @@ that 0700 directory behind, identifiable by name; a later run
 never auto-deletes it and no secure-erasure claim is made.
 Disk budget: `--disk-budget BYTES` (default = preflight
 estimate: mask 6x input + 8 MiB + a short-row allowance
-capped at 192 MiB, plus 3x input (uncapped) for
-decoded kept values, the second raw-originals needle set and
-24-byte span records when the policy has both keep and
-non-keep columns, plus up to 2x input capped at 128 MiB for
+capped at 192 MiB, plus 12x input (uncapped) for
+decoded kept values, the second raw-originals needle set,
+24-byte span records and the other per-value spill when the
+policy has both keep and non-keep columns -- live spill
+scales with the value count, not input bytes, so clean
+short-row dumps need far more than the old 3x term allowed
+-- plus up to 2x input capped at 128 MiB for
 per-source needle duplication only when a scoped `leak-ok=`
 is present) refuses before creating anything if below the
-estimate (the refusal names the --disk-budget override), then
+estimate (the refusal names the --disk-budget override; an
+explicit budget below the estimate is not an override --
+only `--snapshot` treats it as a live cap -- so the 12x
+term also raises the smallest explicit budget that starts),
+then
 live temp+spill bytes are observed at checkpoints, large
 appends reserve worst-case bytes before writing, and the run
 refuses past the budget; `peak_observed` is reported. Blood std has no
@@ -687,10 +695,12 @@ phone, city -- 8M distinct values each, 32M masked
 originals) plus a kept note, 756,690,159 B in, passes
 the default disk budget with disk `peak_observed`
 6,941,896,043 B (~9.2x input) against a budget/estimate
-of 7,019,926,631 B -- 99% of the default budget, so a
-slightly different shape at this size may refuse and
-need a raised `--disk-budget` -- at 57.4 MiB RSS in
-340.4 s. That is a different shape from the 8M
+of 7,019,926,631 B -- 99% of the then-default budget
+(3x masked+kept estimate term); under the current 12x
+term that shape's default budget is ~13.8 GB and the same
+peak is about half of it (peak/RSS/time measured under
+the old estimate, not re-run at 8M rows here) -- at
+57.4 MiB RSS in 340.4 s. That is a different shape from the 8M
 distinct-phone rows in one masked column above and from
 the 1.4M-row four-column dump below; none of the three
 numbers stands in for the others.
@@ -714,9 +724,19 @@ Tested size here: clean synthetic dumps up to 1.4M rows
 distinct-phone rows in one masked column (~191 MiB in,
 40.1 MiB RSS, ~1.35 GB disk peak), and 8M rows with four
 masked distinct columns plus a kept note (756,690,159 B
-in, 57.4 MiB RSS, 6,941,896,043 B disk peak at 99% of
-the default budget, 340.4 s) pass the default disk
-budget; larger inputs are untested on this machine and
-may need a raised `--disk-budget` -- the estimate is a
-heuristic, not a bound, and live checkpoints refuse
-closed past it.
+in, 57.4 MiB RSS, 6,941,896,043 B disk peak, 340.4 s;
+99% of the old 3x-term default budget, about half of the
+current 12x-term default, not re-run at 8M rows under it)
+pass the default disk budget. Short-row shapes that
+refused under the old estimate pass under the 12x term
+(gate17, 1M rows each): short varchar id/email/phone/city
+plus a distinct kept note (59,002,645 B in, disk peak
+813,002,645 B, 63.9% of the 1,271,762,810 B default; the
+old estimate was 740,739,005 B), and accented masked
+columns plus kept JSON text carrying a literal `\u`
+escape (98,002,634 B in, peak 1,607,832,415 B, 81.5% of
+the 1,973,762,612 B default; old estimate
+1,091,738,906 B). Larger inputs are untested on this
+machine and may need a raised `--disk-budget` -- the
+estimate is a heuristic, not a bound, and live
+checkpoints refuse closed past it.

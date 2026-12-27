@@ -188,7 +188,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           r.stderr.decode().strip())
     _in = len(SMALL_SQL.encode())
     est = (6 * _in + 8388608 + min(6 * _in, 201326592)
-           + min(3 * _in, 201326592))  # keep+mask allowance
+           + 12 * _in)  # keep+mask allowance (v17: 12x)
     r = run(["--disk-budget", str(est), "--mask", str(polp), str(src),
              str(dst)])
     m = re.search(rb"disk budget=(\d+) estimate=(\d+) peak_observed=(\d+)",
@@ -198,7 +198,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           and int(m.group(2)) == est and not leftovers(OUT),
           r.stderr.decode().strip().splitlines()[0] if r.stderr else "")
     # mid-run exceed: many tiny masked values, live temp+spill is
-    # ~15x input, well over the estimate/budget
+    # ~27x input, over even the v17 12x keep+mask estimate
     ncols, nrows = 40, 20000
     cols = ", ".join(f"`c{i}` varchar(50) COLLATE utf8mb4_general_ci"
                      for i in range(ncols))
@@ -216,7 +216,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     dst.write_bytes(sentinel)
     _win = len(wide_sql.encode())
     budget = (6 * _win + 8388608 + min(6 * _win, 201326592)
-              + min(3 * _win, 201326592))
+              + 12 * _win)  # v17 keep+mask allowance
     r = run(["--disk-budget", str(budget), "--mask", str(polp), str(src),
              str(dst)])
     check("disk: mid-run live spill over budget refuses, dest untouched",

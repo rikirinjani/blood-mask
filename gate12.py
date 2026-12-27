@@ -243,7 +243,7 @@ def main():
     check("disk estimate counts decoded/second/spans "
           "(keep+nonkeep) and per-source only when scoped",
           r.returncode == 0 and r2.returncode == 0
-          and est_plain == base_est + 3 * in_len
+          and est_plain == base_est + 12 * in_len  # v17
           and est_scoped == est_plain + min(2 * in_len,
                                             134217728),
           f"plain={est_plain} scoped={est_scoped} "

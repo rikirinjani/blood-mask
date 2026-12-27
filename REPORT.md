@@ -1892,3 +1892,133 @@ HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
   --disk-budget rather than passing silently.
 - Disk estimate remains a heuristic; shapes past it
   refuse closed naming --disk-budget.
+
+## Round 17 — disk estimate 12x masked+kept term (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. External review
+(Duet seq947 point 2 disk estimate, point 1 extra escaped
+shapes). Experimental, unaudited `std.crypto`, no absence
+claim: the leak search remains whole-value and bounded as
+stated in the README. HMAC prefix stays `blood-mask/v6`,
+pseudonyms still join.
+
+### What was fixed
+
+- Disk preflight estimate (seq947.2): clean short-row
+  dumps refused on the default budget -- 1M rows of short
+  varchar id/email/phone/city plus a distinct kept note
+  (55 MB in) needed ~765 MB against a ~705 MB default,
+  the same shape with an 8/9-byte NULL note (53 MB)
+  ~757 MB against ~687 MB, 1M accented rows with a kept
+  JSON column (107 MB) ~1619 MB against ~1170 MB, and
+  the 8M-row four-column shape sat at 99% of its default.
+  Cause: live temp+spill scales with the number of values
+  (fixed-size distinct/needle/span records per value),
+  not with input bytes, and the masked+kept term of the
+  estimate was only 3x input. Fix, as tested externally:
+  that term is now 12x input (10x still left a 4M-row
+  accented shape at ~94% of the default, so 12x), only
+  when the policy has both keep and non-keep columns.
+  Copy (input + 1 MiB), values (6x + 16 MiB) and snapshot
+  (24x + 16 MiB advisory, no default budget) estimates
+  are unchanged, as is the no-keep mask estimate.
+  Explicit `--disk-budget` semantics are unchanged: a
+  budget below the estimate still refuses preflight with
+  nothing created (snapshot excepted, where it is a live
+  cap), so raising the estimate also raises the smallest
+  explicit budget that starts -- gate17 pins this (an
+  explicit budget at the old 3x estimate on both 1M
+  shapes refuses preflight naming the raised estimate;
+  a budget at the estimate passes; the gate4 wide shape
+  still exceeds even the raised budget mid-run, so the
+  live-cap refusal is still exercised). The estimate
+  remains a heuristic, not a bound: extreme shapes past
+  it refuse closed naming --disk-budget. README's 8M-row
+  numbers now state they were measured at 99% of the old
+  default and are about half of the current default
+  (~13.8 GB), not re-run at 8M rows under the 12x term.
+- Escaped-copy shapes (seq947.1, regression only -- all
+  already refused on v16, none were in gate16): masked
+  `Smith & Budi` as `Smith \u0026 Budi` and `O'Example`
+  as `O\u0027Example` in valid JSON, log prefix,
+  JSON-lines and truncated JSON; `José Example` in
+  JSON-in-JSON under a log prefix, with the outer
+  document cut off after the name, with the inner
+  document cut off, and 3-deep (plain and log-prefixed);
+  half-escaped `José M\u00fcller` (raw é, escaped ü) in
+  valid JSON, log prefix and JSON-in-JSON. Gate17 runs
+  each plain and `--chunk` (refuse, sentinel untouched,
+  original absent from stderr) with different-name
+  controls passing in both modes.
+
+### Gate results
+
+- blood check ok; blood test 30/30 (cached; no unit-test
+  change -- the estimate is a constant in run_stream,
+  pinned exactly by gate17/gate12/gate13/gate4);
+  blood lint rc 1 (321 advice/warning lines, same count
+  as v16, pre-existing style).
+- gate17 **56/56**: exact estimate formulas (mask
+  keep+nonkeep base+12x, no-keep base only, scoped adds
+  its term, copy/values/snapshot unchanged, snapshot
+  explicit budget is a live cap), explicit budget tiny /
+  estimate-1 refuses preflight with no leftovers, budget
+  at estimate passes, 15 escaped-copy shapes refuse and
+  4 controls pass (plain + `--chunk`), and both 1M-row
+  shapes pass the default budget with room left while
+  their peak exceeds the old 3x estimate:
+  short varchar id/email/phone/city + distinct kept note
+  59,002,645 B in, budget 1,271,762,810 B, peak
+  813,002,645 B (63.9% of budget, 13.78x input; old
+  estimate 740,739,005 B); accented masked columns +
+  kept JSON text with a literal `\u` escape
+  98,002,634 B in, budget 1,973,762,612 B, peak
+  1,607,832,415 B (81.5% of budget, 16.41x input; old
+  estimate 1,091,738,906 B). Wall times in that run
+  (256.7 s / 59.4 s) were under heavy machine load and
+  are not claimed.
+- All prior gates re-run: gate 14/14 refused+sentinel,
+  gate2 55/55, gate3 30/30, gate4 21/21 (estimate
+  formula updated to 12x; wide shape still refuses
+  mid-run over budget), gate5 30/30, gate6 23/23,
+  gate7 32/32, gate8 17/17, gate9 35/35, gate10 25/25,
+  gate11 43/43, gate12 38/38 (formula 12x), gate13
+  33/33 (formula 12x; 1.1-1.4M rows pass default),
+  gate14 64/64, gate15 98/98, gate16 170/170.
+- Files: `main.blood` (v17 header + estimate term and
+  comment), `gate17.py` (new), `gate4.py`/`gate12.py`/
+  `gate13.py` (estimate formulas 3x -> 12x), `README.md`
+  (estimate wording, explicit-budget bar, gate17 line,
+  tested-size numbers), `REPORT.md`, rebuilt `mask`
+  binary, generated `fixtures17/`/`out17/` gate
+  artefacts (plus regenerated prior-gate artefacts).
+  Nothing else touched; no push, no Common Room post.
+
+### Failed / untested / not taken (v17)
+
+- The 12x term is a recalibrated heuristic from the
+  measured shapes above, not a bound and not a
+  value-counting first pass: a shape with still shorter
+  rows / more columns per byte can pass the estimate
+  mid-run and refuse closed naming --disk-budget
+  (gate4's wide shape does exactly that). Counting
+  values in a first pass was not taken.
+- Explicit `--disk-budget` below the estimate still
+  refuses preflight rather than acting as a pure live
+  cap (snapshot excepted): the smallest explicit budget
+  that starts a masked+kept run is now the raised
+  estimate, even for a shape whose actual peak is
+  lower. Documented in README; semantics kept because
+  no gate broke under them.
+- Not re-run here: the 8M-row four-column shape and the
+  4M-row accented shape under the 12x default (their
+  peaks against the new default are arithmetic from
+  the previously measured peaks, stated as such), the
+  NULL-note 1M variant (probed at 200k rows only:
+  peak 14.96x input, which the 12x term covers with
+  room at 1M scale by arithmetic, not run), and
+  any real-server load (no MariaDB/MySQL on this
+  machine, as before).
+- Disk estimate remains a heuristic; shapes past it
+  refuse closed naming --disk-budget.
