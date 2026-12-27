@@ -285,3 +285,29 @@ Blood std.crypto unaudited upstream, labelled experimental /
 not production-safe in help and receipt. Leak limits and the
 leak-ok whole-column switch-off are in the help text.
 See REPORT.md round 8.
+
+## Round 19 notes
+
+Quoted text inside valid JSON: a decoded JSON string entry
+carrying a single quote gets the same whole-text unescape
+passes as one carrying JSON structure (`{`, `[`, `"`), so
+SQL/error text quoting `'Hello,\nAnna'` and a
+`Bob O\'Example` copy refuse. The trigger stays a byte
+test on the decoded entry, not a SQL parser: clean quoted
+text and a Windows path in JSON pass, a quoted path
+segment can false-refuse (safe side), and the same escaped
+text with no quote or structure around it still passes --
+a stated bound of the level-aware decoding.
+
+Disk budget: an explicit `--disk-budget` is the hard live
+cap in every mode and is never refused preflight for
+sitting below the conservative estimate; the estimate is
+only the default when no budget is stated (snapshot: no
+default). The v18 `--disk-budget-below-estimate` flag is
+kept as a documented compatibility no-op (same receipt
+note, no enforcement change) so older command lines keep
+working; a below-estimate budget without it is receipted
+`below_estimate_budget=live_cap`. The masked+kept term of
+the default estimate is 18x input (was 12x) for
+wider-script names and the thin margin independent review
+measured on an accented shape. See REPORT.md round 19.

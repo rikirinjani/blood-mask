@@ -62,7 +62,12 @@ warning for every kept text column.
   raw/canonical only. Kept text that is not a whole valid
   JSON document is whole-text JSON-unescaped and searched,
   which can false-refuse a literal backslash escape in
-  plain text (`C:\nanna` against a masked `Anna`).
+  plain or quoted text (`C:\nanna` against a masked
+  `Anna`). Inside valid JSON, a decoded string carrying
+  JSON or quoted text (a single quote in it) gets the
+  same passes; the same escaped text with no quote or
+  structure around it (`{"t":"Hello,\\nAnna"}`) still
+  passes -- a stated bound, not a claim.
   Header lines naming the source host/database are copied
   as they are -- check them before sharing.
 - `--chunk`/`--split` are an in-memory split-invariance
@@ -72,7 +77,7 @@ warning for every kept text column.
 Normal mode streams with bounded memory (fixed buffers,
 token/statement caps, disk spill for distinct/needle records
 in a private 0700 work directory with 0600 files, an explicit
-disk budget with preflight estimate, temp-file output renamed
+disk budget (explicit budget = hard live cap), temp-file output renamed
 only on success). Fakes are `m-<base36>` under an HMAC prefix
 of blood-mask/v6, so pseudonyms join across dumps under the
 same key, namespace, domain, length and normalisation
@@ -112,8 +117,9 @@ python3 gate13.py                     # disk double-count 1.1-1.4M rows, trailin
 python3 gate14.py                     # JSON member names, kept TEXT JSON object/array decoding, scoped independence, Bloom cap
 python3 gate15.py                     # ASCII-only JSON needle (nested/JSON-lines/truncated/log-prefix), hit=member_name|value, snapshot view/trigger surrounding lines
 python3 gate16.py                     # whole-text JSON unescape (log/JSON-lines/truncated/JSON-in-JSON/form, short+accented), iterative JSON depth 99/100/101/500 + json_depth_over_limit receipt
-python3 gate17.py                     # disk estimate 12x masked+kept term, 1M short-row + 1M accented/kept-JSON default budget, explicit-budget semantics, escaped-copy shapes
-python3 gate18.py                     # --disk-budget-below-estimate opt-in: below-estimate hard live cap, default unchanged, receipt note, copy/values/snapshot/chunk, usage errors
+python3 gate17.py                     # disk estimate 18x masked+kept term, 1M short-row + 1M accented/kept-JSON default budget, explicit-budget live cap, escaped-copy shapes
+python3 gate18.py                     # explicit --disk-budget = hard live cap below estimate, --disk-budget-below-estimate compat no-op, receipt notes, copy/values/snapshot/chunk, usage errors
+python3 gate19.py                     # quoted text in valid JSON leak, explicit-budget live cap at 1M rows (900 MB passes / 500 MB stops), 18x estimate
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
@@ -291,9 +297,10 @@ bound (measured ~16x input; the advisory estimate printed is
 24x input + 16 MiB), so a default cap refused legitimate
 short-row snapshots. An explicit `--disk-budget BYTES` is a
 live cap on temp bytes, checkpoint-enforced closed, and is
-not refused preflight for sitting below the estimate (so
-`--disk-budget-below-estimate` refuses with `--snapshot` as
-redundant -- there is no preflight waiver to claim).
+not refused preflight for sitting below the estimate --
+the same live-cap rule as every other mode (below), so
+`--disk-budget-below-estimate` is accepted with
+`--snapshot` as the same compatibility no-op.
 `--values` keeps its 6x + 16 MiB default. `--db NAME` is the
 short form of `--database NAME` (current database for a dump
 without `USE`, also for `--snapshot`); `--db-map OLD=NEW`
@@ -567,15 +574,26 @@ escaped backtick):
   text is whole-text JSON-unescaped without a validity
   check (up to 3 passes, each searched as `hit=value`),
   and a decoded JSON string that itself carries JSON text
-  (JSON-in-JSON) gets the same whole-text passes, so a
-  short original (4-7 bytes, accented names included)
-  after a `\n`, `\r` or `\t` escape refuses in all of
-  those shapes, plain and `--chunk`, while the same
-  shapes with a different name pass. That approximation
+  (JSON-in-JSON) or quoted text -- a single quote in it,
+  as in SQL or error text inside valid JSON
+  (`{"sql":"insert into m values ('Hello,\\nAnna')"}`,
+  `{"error":"ValueError: 'Hello,\\nAnna'"}`, a
+  `Bob O\\'Example` copy) -- gets the same whole-text
+  passes, so a short original (4-7 bytes, accented names
+  included) after a `\n`, `\r` or `\t` escape refuses in
+  all of those shapes, plain and `--chunk`, while the
+  same shapes with a different name pass, as does a
+  Windows path in JSON (`{"path":"C:\\nanna..."}` --
+  no quote or structure, so no extra pass). The same
+  escaped text with no quote at all
+  (`{"t":"Hello,\\nAnna"}`) still passes: that is a
+  stated bound of the level-aware decoding, not a claim
+  that such a copy is safe to share. That approximation
   can false-refuse: `C:\nanna` as plain kept text
   unescapes to a newline before `anna` and refuses a
-  masked `Anna` (the safe side; scope it with `leak-ok=`
-  or mask/null the column). The `kept_text` receipt
+  masked `Anna`, and so can a quoted path segment
+  (`O'Brien\nAnna` inside valid JSON) (the safe side;
+  scope it with `leak-ok=` or mask/null the column). The `kept_text` receipt
   warning states this bound. A copy that mixes raw
   non-ASCII bytes with `\u` escapes for other characters
   of the same original in such a shape is caught by the
@@ -639,49 +657,62 @@ success and on refusal, destination untouched on any error
 including simulated disk-write failure). A killed run leaves
 that 0700 directory behind, identifiable by name; a later run
 never auto-deletes it and no secure-erasure claim is made.
-Disk budget: `--disk-budget BYTES` (default = preflight
-estimate: mask 6x input + 8 MiB + a short-row allowance
-capped at 192 MiB, plus 12x input (uncapped) for
-decoded kept values, the second raw-originals needle set,
-24-byte span records and the other per-value spill when the
+Disk budget: an explicit `--disk-budget BYTES` is the
+hard live cap on temp+spill bytes in every mode
+(`--mask`/`--copy`/`--values`/`--snapshot`, and
+`--check`/`--lex-only` where there is nothing to cap).
+It is never refused preflight for sitting below the
+conservative estimate: state the free space you actually
+have, and a budget between the real peak and the
+estimate passes, while a budget below the peak refuses
+cleanly on the live cap mid-run (output untouched,
+temp/spill cleaned, large appends reserve worst-case
+bytes before writing). The disk receipt notes
+`below_estimate_budget=live_cap` beside
+budget/estimate/`peak_observed` when the stated budget
+sat below the estimate, so the choice is auditable; a
+live-cap refusal notes it too, with the estimate.
+With no `--disk-budget`, the budget is the estimate
+(mask 6x input + 8 MiB + a short-row allowance capped
+at 192 MiB, plus 18x input (uncapped) for decoded kept
+values, the second raw-originals needle set, 24-byte
+span records and the other per-value spill when the
 policy has both keep and non-keep columns -- live spill
 scales with the value count, not input bytes, so clean
-short-row dumps need far more than the old 3x term allowed
--- plus up to 2x input capped at 128 MiB for
-per-source needle duplication only when a scoped `leak-ok=`
-is present) refuses before creating anything if below the
-estimate. The estimate is conservative (a 50k short-row
-shape peaks at ~51% of it, gate17's 1M shape at ~64%), so
-if you know the free space between the actual peak and the
-estimate, state it as a hard cap with the explicit opt-in
-`--disk-budget BYTES --disk-budget-below-estimate`: the
-preflight refusal is waived for that budget, live
-temp+spill bytes are still observed at checkpoints, large
-appends still reserve worst-case bytes before writing, the
-run still refuses past the budget (output untouched,
-temp/spill cleaned), and the disk receipt notes
-`below_estimate_opt_in=used` beside budget/estimate/
-`peak_observed` so the waiver is auditable (`=unused` when
-the budget was at/above the estimate anyway; a live-cap
-refusal under the waiver notes it too). Without the flag
-nothing changes: no budget means the estimate, and an
-explicit budget below it refuses preflight with nothing
-created (only `--snapshot` treats its budget as a live cap
-by default). The flag needs an explicit `--disk-budget`
-(without one there is no cap to accept), refuses
-duplicated, with `--chunk`/`--split` (the in-memory
-diagnostic has no disk budget to enforce, so a stated
-budget there refuses rather than being ignored), and with
-`--snapshot` (redundant, above). It applies to
-`--mask`/`--copy`/`--values` (and `--check`/`--lex-only`
-preflight); it waives nothing else -- leak and every other
-refusal still refuse. Budgeting at exactly a previously
-measured `peak_observed` for the same input/policy is
-enough (gate18 pins peak and peak-1); a different shape
-can peak higher and will refuse closed mid-run, so leave
-margin unless the peak is known for that shape.
-Blood std has no free-space query, so preflight is budget vs estimate, not vs
-actual free space. Measured peak at 20 MiB input is ~5.3x
+short-row dumps need far more than the old 3x term
+allowed, and the term is 18x rather than 12x to leave
+margin for wider-script (Cyrillic/Arabic) names, whose
+multi-byte needles spill more per input byte -- plus up
+to 2x input capped at 128 MiB for per-source needle
+duplication only when a scoped `leak-ok=` is present;
+`--snapshot` alone has no default budget, above).
+The estimate is conservative (a 50k short-row shape
+peaks at ~42% of it, gate17's 1M shapes at ~50% and
+~63%), which is exactly why an explicit budget below it
+is a live cap and not a preflight refusal.
+`--disk-budget-below-estimate` is retained for
+compatibility as a documented no-op: older command
+lines that spell the budget that way keep working, it
+changes no enforcement, and the receipt notes
+`below_estimate_opt_in=used` (`=unused` when the budget
+was at/above the estimate anyway) instead of
+`below_estimate_budget=live_cap`. It still needs an
+explicit `--disk-budget` (without one there is no stated
+cap for it to name) and refuses duplicated and with
+`--chunk`/`--split` (the in-memory diagnostic has no
+disk budget to enforce, so a stated budget there refuses
+rather than being ignored); it is accepted with
+`--snapshot`. Neither spelling waives anything else --
+leak and every other refusal still refuse. Budgeting at
+exactly a previously measured `peak_observed` for the
+same input/policy is enough (gate18 pins peak and
+peak-1; gate19 pins 900 MB passing and 500 MB stopping
+cleanly on 1M short rows); a different shape can peak
+higher and will refuse closed mid-run, so leave margin
+unless the peak is known for that shape.
+Blood std has no free-space query, so the estimate is
+not checked against actual free space; an explicit
+budget is enforced against observed temp+spill bytes. Measured peak at 20 MiB input is ~5.3x
 input. Memory (isolated child RSS): streaming base
 ~3.8 MiB; distinct/collision leaf maps bounded by the 1 MiB
 spill leaf; Bloom adaptive (~10 bits/needle worst-case,
@@ -721,11 +752,13 @@ originals) plus a kept note, 756,690,159 B in, passes
 the default disk budget with disk `peak_observed`
 6,941,896,043 B (~9.2x input) against a budget/estimate
 of 7,019,926,631 B -- 99% of the then-default budget
-(3x masked+kept estimate term); under the current 12x
-term that shape's default budget is ~13.8 GB and the same
-peak is about half of it (peak/RSS/time measured under
-the old estimate, not re-run at 8M rows here) -- at
-57.4 MiB RSS in 340.4 s. That is a different shape from the 8M
+(3x masked+kept estimate term) -- at 57.4 MiB RSS in
+340.4 s. Independent review measured the same 8M-row
+shape (757 MB in) passing at 58 MiB RSS with a 6.9 GB
+disk peak, about 50% of the 12x-term default it was
+measured under; under the current 18x term that shape's
+default budget is ~18.4 GB and the same peak is ~38%
+of it. That is a different shape from the 8M
 distinct-phone rows in one masked column above and from
 the 1.4M-row four-column dump below; none of the three
 numbers stands in for the others.
@@ -750,17 +783,24 @@ distinct-phone rows in one masked column (~191 MiB in,
 40.1 MiB RSS, ~1.35 GB disk peak), and 8M rows with four
 masked distinct columns plus a kept note (756,690,159 B
 in, 57.4 MiB RSS, 6,941,896,043 B disk peak, 340.4 s;
-99% of the old 3x-term default budget, about half of the
-current 12x-term default, not re-run at 8M rows under it)
-pass the default disk budget. Short-row shapes that
-refused under the old estimate pass under the 12x term
+99% of the old 3x-term default budget, ~38% of the
+current 18x-term default) pass the default disk budget.
+Independent review also measured, under the 12x-term
+default: the 8M-row shape above (757 MB in) passing at
+58 MiB RSS / 6.9 GB disk peak (~50% of that default);
+4M accented rows (437 MB in) passing at 70 MiB RSS /
+7.6 GB disk peak (~95% of that default -- the thin
+margin behind the 18x term); and 1M short rows with a
+NULL note (53 MB in) passing with a 757 MB disk peak
+(~65% of that default). Short-row shapes that refused
+under the old estimate pass under the current term
 (gate17, 1M rows each): short varchar id/email/phone/city
 plus a distinct kept note (59,002,645 B in, disk peak
-813,002,645 B, 63.9% of the 1,271,762,810 B default; the
-old estimate was 740,739,005 B), and accented masked
+813,002,645 B, 50.0% of the 1,625,778,680 B default; the
+old 3x estimate was 740,739,005 B), and accented masked
 columns plus kept JSON text carrying a literal `\u`
-escape (98,002,634 B in, peak 1,607,832,415 B, 81.5% of
-the 1,973,762,612 B default; old estimate
+escape (98,002,634 B in, peak 1,607,832,415 B, 62.8% of
+the 2,561,778,416 B default; old estimate
 1,091,738,906 B). Larger inputs are untested on this
 machine and may need a raised `--disk-budget` -- the
 estimate is a heuristic, not a bound, and live

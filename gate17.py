@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-"""blood-mask v17 gate.
+"""blood-mask v17 gate (estimate/budget semantics updated
+for v19).
 
-Synthetic only. Disk preflight estimate: the masked+kept
-(keep + non-keep policy) term is 12x input, not 3x -- live
-temp+spill scales with the value count, so clean short-row
-dumps refused on the default budget (1M short varchar rows
-+ kept note, 1M accented rows + kept JSON). Gate: exact
-estimate formulas (mask keep+nonkeep / no-keep / scoped,
-copy, values, snapshot unchanged), an explicit
---disk-budget below the estimate still refuses preflight
-with nothing created (snapshot excepted: live cap), and
-both 1M-row shapes pass the default budget with room left
-while their observed peak exceeds the old 3x estimate, so
-the shapes really are the ones that used to refuse. Also
+Synthetic only. Disk estimate: the masked+kept
+(keep + non-keep policy) term is 18x input (v19; v17
+raised 3x to 12x) -- live temp+spill scales with the
+value count, so clean short-row dumps refused on the
+default budget (1M short varchar rows + kept note, 1M
+accented rows + kept JSON). Gate: exact estimate
+formulas (mask keep+nonkeep / no-keep / scoped, copy,
+values, snapshot unchanged), an explicit --disk-budget
+below the estimate is the hard live cap, never a
+preflight refusal (tiny budget refuses on live
+temp/spill, estimate-1 passes), and both 1M-row shapes
+pass the default budget with room left while their
+observed peak exceeds the old 3x estimate, so the
+shapes really are the ones that used to refuse. Also
 the remaining escaped-copy shapes: Smith & Budi as
 \\u0026, O'Example as \\u0027, Jose in JSON-in-JSON under a
 log prefix / cutoff / 3-deep, and half-escaped
@@ -106,15 +109,15 @@ def main():
                     ("t", "doc", "keep")])
     r, _ = mask("est-keep", small, keep_pol)
     d = disk_line(r.stderr)
-    check("estimate mask keep+nonkeep = base + 12x input",
+    check("estimate mask keep+nonkeep = base + 18x input",
           r.returncode == 0 and d
-          and d[0] == d[1] == base + 12 * in_len,
+          and d[0] == d[1] == base + 18 * in_len,
           f"disk={d} base={base} in={in_len}")
     r, _ = mask("est-nokeep", small,
                 pol([("t", "name", "mask link=name"),
                      ("t", "doc", "null")]))
     d = disk_line(r.stderr)
-    check("estimate mask no-keep = base only (no 12x term)",
+    check("estimate mask no-keep = base only (no 18x term)",
           r.returncode == 0 and d and d[1] == base,
           f"disk={d} base={base}")
     r, _ = mask("est-scoped", small,
@@ -122,9 +125,9 @@ def main():
                      ("t", "doc",
                       "keep leak-ok=`synthetic`.`t`.`name`")]))
     d = disk_line(r.stderr)
-    check("estimate scoped adds per-source term on top of 12x",
+    check("estimate scoped adds per-source term on top of 18x",
           r.returncode == 0 and d
-          and d[1] == base + 12 * in_len
+          and d[1] == base + 18 * in_len
           + min(2 * in_len, 134217728),
           f"disk={d} base={base}")
     src, _pf = write("est-modes", small)
@@ -153,33 +156,48 @@ def main():
     r = run(["--disk-budget", "1048576", "--snapshot",
              str(src)])
     check("snapshot explicit budget below estimate is a "
-          "live cap, not preflight refusal",
+          "live cap, not a preflight refusal",
           r.returncode == 0
           and b"below preflight estimate" not in r.stderr,
           r.stderr.decode(errors="replace")[-300:])
 
-    # --- 2: explicit budget semantics (mask) unchanged ---
-    est = base + 12 * in_len
-    for label, budget in (("tiny", 100),
-                          ("estimate-1", est - 1)):
-        r, dst = mask(f"explicit-{label}", small, keep_pol,
-                      extra=("--disk-budget", str(budget)),
-                      sentinel=True)
-        check(f"explicit --disk-budget {label} below estimate "
-              "refuses preflight, sentinel untouched, "
-              "no leftovers",
-              r.returncode == 2
-              and dst.read_bytes() == b"SENTINEL"
-              and b"below preflight estimate" in r.stderr
-              and str(est).encode() in r.stderr
-              and not leftovers(),
-              r.stderr.decode(errors="replace")[-300:])
+    # --- 2: explicit budget semantics (mask), v19 ---
+    # explicit budget below the estimate = hard live cap,
+    # never a preflight refusal: a tiny budget refuses on
+    # live temp/spill, estimate-1 passes with the
+    # below_estimate_budget=live_cap receipt note
+    est = base + 18 * in_len
+    r, dst = mask("explicit-tiny", small, keep_pol,
+                  extra=("--disk-budget", "100"),
+                  sentinel=True)
+    check("explicit --disk-budget tiny below estimate "
+          "refuses on live cap, sentinel untouched, "
+          "no leftovers, no preflight wording",
+          r.returncode == 2
+          and dst.read_bytes() == b"SENTINEL"
+          and b"disk budget exceeded" in r.stderr
+          and b"below_estimate_budget=live_cap" in r.stderr
+          and b"below preflight estimate" not in r.stderr
+          and not leftovers(),
+          r.stderr.decode(errors="replace")[-300:])
+    r, dst = mask("explicit-estimate-1", small, keep_pol,
+                  extra=("--disk-budget", str(est - 1)))
+    d = disk_line(r.stderr)
+    check("explicit --disk-budget estimate-1 passes as "
+          "live cap, receipt below_estimate_budget=live_cap",
+          r.returncode == 0 and d and d[0] == est - 1
+          and d[1] == est and d[2] <= d[0]
+          and b"below_estimate_budget=live_cap" in r.stderr
+          and b"below_estimate_opt_in" not in r.stderr,
+          r.stderr.decode(errors="replace")[-300:])
     r, dst = mask("explicit-at-estimate", small, keep_pol,
                   extra=("--disk-budget", str(est)))
     d = disk_line(r.stderr)
-    check("explicit --disk-budget at estimate passes",
+    check("explicit --disk-budget at estimate passes, "
+          "no below-estimate note",
           r.returncode == 0 and d and d[0] == est
-          and d[2] <= d[0],
+          and d[2] <= d[0]
+          and b"below_estimate" not in r.stderr,
           r.stderr.decode(errors="replace")[-300:])
 
     # --- 3: escaped-copy shapes (plain + --chunk) ---
@@ -275,23 +293,10 @@ def main():
         old_est = (6 * in_size + 8388608
                    + min(6 * in_size, 201326592)
                    + 3 * in_size)
-        new_est = old_est + 9 * in_size
+        new_est = old_est + 15 * in_size  # 18x term (v19)
         dst = OUT / (label + ".out.sql")
-        # explicit budget at the OLD estimate now sits below
-        # the raised estimate: still a preflight refusal
-        # (semantics unchanged, bar raised), nothing created
-        dst.write_bytes(b"SENTINEL")
-        r = run(["--disk-budget", str(old_est)] + list(NS) +
-                ["--mask", str(pf), str(src), str(dst)])
-        check(f"{label}: explicit budget at old 3x estimate "
-              "refuses preflight naming the raised estimate",
-              r.returncode == 2
-              and dst.read_bytes() == b"SENTINEL"
-              and b"below preflight estimate" in r.stderr
-              and str(new_est).encode() in r.stderr
-              and not leftovers(),
-              r.stderr.decode(errors="replace")[-300:])
-        dst.unlink()
+        if dst.exists():
+            dst.unlink()
         t0 = time.time()
         r = run(list(NS) + ["--mask", str(pf), str(src),
                             str(dst)])
@@ -354,8 +359,8 @@ def main():
 
     # --- 5: README ---
     readme = (ROOT / "README.md").read_text()
-    check("README states 12x masked+kept estimate term",
-          "plus 12x input (uncapped)" in readme)
+    check("README states 18x masked+kept estimate term",
+          "plus 18x input (uncapped)" in readme)
     check("README lists gate17",
           "python3 gate17.py" in readme)
 

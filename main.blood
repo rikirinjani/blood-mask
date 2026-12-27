@@ -1,6 +1,35 @@
 namespace mask
 
-// blood-mask v18 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v19 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v19 (external review): (1) a short original in quoted
+// text inside valid JSON no longer leaks -- a decoded
+// JSON string entry carrying a single quote now gets the
+// whole-text unescape passes too (byte 39 joins {, [ and
+// " in nested_unescape_passes), so {"sql":"insert into m
+// values ('Hello,\\nAnna')"}, an error string quoting
+// 'Hello,\\nAnna', and Bob O\\'Example refuse plain and
+// --chunk; clean quoted text and a Windows path in JSON
+// ({"path":"C:\\nanna..."}) still pass, and the same
+// text with no quote at all ({"t":"Hello,\\nAnna"})
+// still passes -- a stated bound, not a claim. (2) An
+// explicit --disk-budget is now simply the hard live cap
+// in every mode: it is never refused preflight for
+// sitting below the conservative estimate, so a budget
+// between the actual peak and the estimate passes and a
+// budget below the peak refuses cleanly on the live cap
+// (sentinel untouched, temp/spill cleaned). No budget
+// still means the estimate (snapshot: no default).
+// --disk-budget-below-estimate is retained for
+// compatibility as a documented no-op (it changes no
+// enforcement; the receipt still notes
+// below_estimate_opt_in=used/unused when it is given, and
+// a below-estimate explicit budget without it is
+// receipted below_estimate_budget=live_cap). (3) The
+// masked+kept term of the default estimate is 18x input,
+// not 12x: wider-script (Cyrillic/Arabic) names spill
+// more per input byte, and independent review measured a
+// 4M-row accented shape at ~95% of the 12x default.
+// HMAC prefix stays blood-mask/v6.
 // v18 (external review): explicit opt-in below the disk
 // preflight estimate. The estimate is conservative (v17:
 // masked+kept 12x input; a 50k short-row shape peaks at
@@ -248,8 +277,8 @@ namespace mask
 // domain and normalisation version. Key may come from a
 // private --key-file (0600) instead of the environment.
 // v4 (Dots seq 756 / Duet seq 762): private 0700 work directory +
-// 0600 spill/temp files, explicit disk budget with preflight
-// estimate and observed-peak reporting, CHECK-constraint and
+// 0600 spill/temp files, explicit disk budget (live cap)
+// with estimate and observed-peak reporting, CHECK-constraint and
 // too-short-column refusal at CREATE TABLE time, and fewer copies
 // of a large literal. Fake format is unchanged from v2/v3
 // (then masked-<24 lowercase hex> = 31 chars, 96 bits; JSON 33;
@@ -6497,21 +6526,25 @@ fn whole_unescape_passes(b: [u8]) -> Vec<Vec<u8>> {
 }
 
 // Whole-text passes for one decoded JSON string entry that
-// itself carries JSON text (JSON-in-JSON, v16): the entry
-// contains a backslash and a {, [ or " -- an inner
-// document, a truncated/log-prefixed inner shape, or an
-// inner JSON string. A plain entry with a literal
-// backslash escape and no JSON structure (the \nAnna a
-// valid document's "\\nAnna" decodes to, a Windows path)
-// gets no passes: escape levels inside a valid document
-// stay distinguished, exactly as the single-string
-// decoding left them.
+// itself carries JSON text (JSON-in-JSON, v16) or quoted
+// text (v19): the entry contains a backslash and a {, [,
+// " or ' -- an inner document, a truncated/log-prefixed
+// inner shape, an inner JSON string, or SQL/error text
+// quoting a value ('Hello,\nAnna', Bob O\'Example). A
+// plain entry with a literal backslash escape and none
+// of those bytes (the \nAnna a valid document's
+// "\\nAnna" decodes to, a Windows path C:\nanna) gets
+// no passes: escape levels inside a valid document stay
+// distinguished, exactly as the single-string decoding
+// left them, and the same text with no quote at all
+// still passes (stated bound). The safe side: a quoted
+// Windows path segment (O'Brien\nAnna) can false-refuse.
 fn nested_unescape_passes(entry: [u8]) -> Vec<Vec<u8>> {
     if !has_backslash(entry) { return [] }
     let jsonish = false
     for i in 0..entry.len() {
         if entry[i] == 123 || entry[i] == 91
-            || entry[i] == 34 {
+            || entry[i] == 34 || entry[i] == 39 {
             jsonish = true
         }
     }
@@ -6982,10 +7015,10 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 // member-name hit is attributed as one. A
                 // plain literal that cannot start JSON text
                 // is not decoded just to check. A decoded
-                // entry that itself carries JSON text
-                // (JSON-in-JSON) also gets whole-text
-                // unescape passes, kind 0, after every
-                // single-string entry.
+                // entry that itself carries JSON or quoted
+                // text (JSON-in-JSON, 'Hello,\nAnna') also
+                // gets whole-text unescape passes, kind 0,
+                // after every single-string entry.
                 let fb = plain_literal_first_byte(
                     data[starts[vt]..ends[vt]])
                 if kstatus == 1
@@ -8642,9 +8675,13 @@ fn policy_summary(ctx: Ctx) -> str {
             summary.push(" form data, malformed or bare escapes")
             summary.push(" -- is whole-text JSON-unescaped")
             summary.push(" (up to 3 passes) and searched, as is")
-            summary.push(" a decoded string carrying JSON text;")
+            summary.push(" a decoded string carrying JSON or")
+            summary.push(" quoted text (a single quote in it);")
             summary.push(" that can false-refuse a literal")
-            summary.push(" backslash escape in plain text, and")
+            summary.push(" backslash escape in plain/quoted")
+            summary.push(" text, the same escaped text with")
+            summary.push(" no quote/structure in valid JSON")
+            summary.push(" still passes (stated bound), and")
             summary.push(" percent/HTML encodings are still not")
             summary.push(" decoded)\n")
         }
@@ -9764,8 +9801,8 @@ struct Pipe {
     // writers a checkpoint is summing (conservative estimate)
     disk_budget: u64, disk_estimate: u64, disk_peak: u64,
     disk_base: u64, disk_tick: u64, temp_path: str,
-    // v18: --disk-budget-below-estimate opt-in was given;
-    // only "used" when disk_budget < disk_estimate
+    // v18 flag, v19 compat no-op: given on the CLI;
+    // receipted used only when disk_budget < disk_estimate
     disk_below_estimate: bool,
     snapshot: bool, snap_records: u64
 }
@@ -9857,10 +9894,18 @@ fn disk_observe(mut pipe: Pipe, live: u64) -> bool {
         std.text.push_u64(mut msg, live)
         msg.push(" > budget ")
         std.text.push_u64(mut msg, pipe.disk_budget)
-        msg.push(" bytes (closed;")
-        if pipe.disk_below_estimate
-            && pipe.disk_budget < pipe.disk_estimate {
-            msg.push(" below_estimate_opt_in=used;")
+        msg.push(" bytes (closed; estimate=")
+        std.text.push_u64(mut msg, pipe.disk_estimate)
+        msg.push(";")
+        if pipe.disk_budget < pipe.disk_estimate {
+            // v19: an explicit budget below the estimate
+            // is the hard live cap, flag or no flag; the
+            // note says which spelling stated it
+            msg.push(if pipe.disk_below_estimate {
+                " below_estimate_opt_in=used;"
+            } else {
+                " below_estimate_budget=live_cap;"
+            })
         }
         msg.push(" raise --disk-budget)")
         return pipe_fail(mut pipe, 0, msg)
@@ -9877,19 +9922,19 @@ fn disk_reserve_ok(live: u64, extra: u64, budget: u64) -> bool {
     budget == 0 || live + extra <= budget
 }
 
-// Preflight decision (v18), pure core for unit tests: an
-// explicit budget below the estimate refuses before
-// anything is created, unless the user opted in with
-// --disk-budget-below-estimate, in which case the budget
-// is the hard live cap. Snapshot never refuses preflight
-// (its budget is already a live cap only, and the opt-in
-// flag is refused there as a no-op). The default budget
-// equals the estimate, so budget < estimate can only be
-// an explicit --disk-budget.
-priv fn disk_preflight_refuses(budget: u64, estimate: u64,
-                          snapshot: bool,
-                          below_opt_in: bool) -> bool {
-    !snapshot && budget < estimate && !below_opt_in
+// Budget selection (v19), pure core for unit tests: an
+// explicit --disk-budget is the hard live cap in every
+// mode and is never refused preflight for sitting below
+// the conservative estimate (v18 needed an opt-in flag
+// for that; the flag is now a compat no-op). No explicit
+// budget means the estimate, except snapshot, which has
+// no default budget (0 = no cap). So budget < estimate
+// can only be an explicit --disk-budget.
+priv fn disk_budget_for(explicit: u64, estimate: u64,
+                   snapshot: bool) -> u64 {
+    if explicit > 0 { explicit }
+    else if snapshot { 0 }
+    else { estimate }
 }
 
 priv fn disk_below_estimate_used(budget: u64, estimate: u64,
@@ -12186,7 +12231,8 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 // SQL-decoded value so a member-name hit is
                 // attributed as one; see kept_json_entries).
                 // A decoded entry that itself carries JSON
-                // text (JSON-in-JSON) also gets whole-text
+                // or quoted text (JSON-in-JSON,
+                // 'Hello,\nAnna') also gets whole-text
                 // unescape passes, kind 0, after every
                 // single-string entry.
                 let fb = plain_literal_first_byte(vbytes)
@@ -13468,15 +13514,18 @@ fn remove_work_dir(path: str) needs { std.sys.Fs } {
 // refusal. A killed run leaves the 0700 directory behind with an
 // identifiable .blood-mask-<pid>-<nonce>.work name; it is never
 // auto-deleted by a later run (it may belong to a live run), and
-// no secure-erasure claim is made. Disk budget: preflight
-// estimate from input size refuses before anything is created if
-// --disk-budget is below it, unless --disk-budget-below-estimate
-// opts in to that budget as the hard live cap (v18; receipted
-// below_estimate_opt_in=used/unused); live temp+spill bytes are
-// then observed at checkpoints and the run refuses past the
-// budget either way.
-// Blood std has no free-space query, so preflight is budget vs
-// estimate, not vs actual free space (untested on a full disk
+// no secure-erasure claim is made. Disk budget: the
+// estimate from input size is the default budget; an
+// explicit --disk-budget is the hard live cap in every
+// mode and is never refused preflight for sitting below
+// the estimate (v19; --disk-budget-below-estimate is a
+// compat no-op, receipted below_estimate_opt_in=
+// used/unused, a below-estimate budget without it
+// below_estimate_budget=live_cap); live temp+spill bytes
+// are observed at checkpoints and the run refuses past
+// the budget either way.
+// Blood std has no free-space query, so the estimate is
+// not vs actual free space (untested on a full disk
 // beyond the RLIMIT_FSIZE write-failure gate).
 // SHA-256 hex of a whole file, streamed (snapshot receipt).
 fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } {
@@ -13518,7 +13567,9 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     }
     let in_size = try { std.sys.Fs.size(fd_in)? }
                   catch { std.sys.IoError { .. } => 0 }
-    // disk preflight estimate (live temp+spill peak, conservative)
+    // disk estimate (live temp+spill peak, conservative;
+    // the default budget, not a preflight bar on an
+    // explicit --disk-budget)
     let disk_estimate = if mode == 3 {
         // 6x + 8 MiB, plus a short-row allowance tapering to a
         // 192 MiB cap: distinct short values spill ~10.5x input
@@ -13542,13 +13593,19 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         // accented + kept JSON, 107 MB, ~1619 MB vs ~1170 MB;
         // 8M four-column at 99% of default) refused on the
         // default budget. 10x still left 4M accented rows at
-        // ~94% of default, hence 12x. The estimate stays a
-        // heuristic: extreme shapes past it refuse closed
-        // naming --disk-budget, and an explicit budget below
-        // the estimate still refuses preflight (snapshot
-        // excepted) unless --disk-budget-below-estimate
-        // opts in to it as the hard live cap (v18), so this
-        // also raises that bar for the default path.
+        // ~94% of default, hence 12x. v19: 18x, not 12x --
+        // wider-script (Cyrillic/Arabic) names spill more
+        // per input byte (multi-byte needles in both sets
+        // plus the ASCII-only JSON form), and independent
+        // review measured a 4M-row accented shape (437 MB
+        // in) peaking ~7.6 GB, ~95% of the 12x default --
+        // too thin a margin for a default. The estimate
+        // stays a heuristic: extreme shapes past it refuse
+        // closed naming --disk-budget, and an explicit
+        // budget is the hard live cap whether it sits
+        // below or above the estimate (v19), so raising
+        // the term only raises the default, never a bar an
+        // explicit budget must clear.
         // Per-source needle duplication (the same original
         // staged once per source column so a scoped allowance
         // cannot hide another source) is counted only when a
@@ -13569,11 +13626,12 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
             + (if 6 * in_size < 201326592 { 6 * in_size }
                else { 201326592 })
         if has_keep && has_nonkeep {
-            // v13 uncapped, v17 12x: decoded kept values,
-            // the second needle set and span records scale
-            // with the value count; short-row dumps spill
-            // far more per input byte than 3x allowed
-            est += 12 * in_size
+            // v13 uncapped, v17 12x, v19 18x: decoded kept
+            // values, the second needle set and span
+            // records scale with the value count; short-row
+            // and wider-script dumps spill far more per
+            // input byte than 3x/12x allowed
+            est += 18 * in_size
         }
         if has_scoped {
             est += if 2 * in_size < 134217728 {
@@ -13608,23 +13666,12 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                         }
                         else if mode == 0 { in_size + 1048576 }
                         else { 1048576 }
-    let disk_budget = if disk_budget_arg > 0 { disk_budget_arg }
-                      else if snapshot { 0 }
-                      else { disk_estimate }
-    if disk_preflight_refuses(disk_budget, disk_estimate,
-                              snapshot,
-                              disk_below_estimate) {
-        close_quiet_fd(move fd_in)
-        let msg = "error: disk budget "
-        std.text.push_u64(mut msg, disk_budget)
-        msg.push(" below preflight estimate ")
-        std.text.push_u64(mut msg, disk_estimate)
-        msg.push(" bytes for input ")
-        std.text.push_u64(mut msg, in_size)
-        msg.push(" bytes (closed; nothing created; raise --disk-budget, or add --disk-budget-below-estimate to accept this budget as the hard live cap)")
-        std.sys.Stdio.eprintln(msg)
-        return 2
-    }
+    // v19: an explicit budget is the hard live cap, never
+    // refused preflight below the estimate; the estimate
+    // is only the default when no budget is stated
+    let disk_budget = disk_budget_for(disk_budget_arg,
+                                      disk_estimate,
+                                      snapshot)
     let (pid, nonce) = std.sys.Fs.temp_seed(
         if out_path != "" { out_path.clone() } else { in_path.clone() })
     let seed = ".blood-mask-"
@@ -14081,15 +14128,23 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                 std.text.push_u64(mut dmsg, pipe.disk_peak)
                 dmsg.push(" work=private-0700 files=0600")
                 if pipe.disk_below_estimate {
-                    // v18 audit note: used = the waiver let a
-                    // below-estimate budget start (budget /
-                    // estimate / peak above are the numbers);
-                    // unused = budget was at/above estimate
+                    // v18 audit note, kept in v19 for compat:
+                    // used = the stated budget sat below the
+                    // estimate (budget / estimate / peak
+                    // above are the numbers); unused = it was
+                    // at/above the estimate anyway. The flag
+                    // itself changes no enforcement now.
                     dmsg.push(if disk_below_estimate_used(
                         pipe.disk_budget, pipe.disk_estimate,
                         pipe.disk_below_estimate) {
                         " below_estimate_opt_in=used"
                     } else { " below_estimate_opt_in=unused" })
+                } else if pipe.disk_budget > 0
+                    && pipe.disk_budget < pipe.disk_estimate {
+                    // v19: explicit budget below the estimate
+                    // without the compat flag -- it was the
+                    // hard live cap, not a preflight refusal
+                    dmsg.push(" below_estimate_budget=live_cap")
                 }
                 std.sys.Stdio.eprintln(dmsg)
             }
@@ -14158,8 +14213,8 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v4 stream: schema lines incl. defaults/indexes/enum/set/auto_increment/unmodeled-presence + typed values + completion receipt; no default disk budget, --disk-budget is a live cap)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --lex-only IN.sql   (lexer profile probe)")
-    std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
-    std.sys.Stdio.eprintln("       mask --disk-budget BYTES --disk-budget-below-estimate [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql]  (opt-in: accept a budget below the conservative preflight estimate as the hard live cap; without it a below-estimate budget refuses preflight, nothing created; live checkpoints still refuse past the budget, receipt notes below_estimate_opt_in=used/unused; needs --disk-budget, not with --chunk/--split or --snapshot, whose budget is already a live cap)")
+    std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]  (explicit budget = hard live cap on temp+spill in every mode, never refused preflight for sitting below the conservative estimate -- masked+kept estimate term 18x input; no budget = the estimate, except --snapshot which has no default; a below-estimate budget is receipted below_estimate_budget=live_cap, live checkpoints refuse past it, output untouched)")
+    std.sys.Stdio.eprintln("       mask --disk-budget BYTES --disk-budget-below-estimate [...]  (compatibility no-op, not required: an explicit budget is already a live cap; accepted so older command lines keep working, changes no enforcement, receipt notes below_estimate_opt_in=used/unused instead; needs --disk-budget, not with --chunk/--split)")
     std.sys.Stdio.eprintln("normal mode streams with bounded memory; --chunk/--split use the in-memory diagnostic pipeline")
     std.sys.Stdio.eprintln("       mask --key-file KEYFILE --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --database NAME --mask POLICY IN.sql OUT.sql  (dump without USE; --db NAME is the short form, also for --snapshot)")
@@ -14171,7 +14226,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("policy: keep [leak-ok | leak-ok=`db`.`table`.`column` ...] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
-    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals and the ASCII-only JSON-escaped form of a non-ASCII original; a whole valid JSON object/array in kept text, or any valid JSON in a known JSON column, is decoded string by string at any nesting depth -- valid nesting deeper than 100 is receipted json_depth_over_limit, not treated as malformed -- and kept text that is not such a document (log prefix, JSON-lines, truncated JSON, payload=, BOM prefix, form data, malformed or bare escapes) is whole-text JSON-unescaped up to 3 passes and searched, as is a decoded string carrying JSON text (JSON-in-JSON), so a short original after a \\n/\\r/\\t escape refuses in all those shapes, while a literal escaped backslash-n inside a valid JSON document still passes and a literal backslash escape in plain text can false-refuse; refusals say hit=member_name for a decoded JSON member name, hit=value otherwise, never the text), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
+    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals and the ASCII-only JSON-escaped form of a non-ASCII original; a whole valid JSON object/array in kept text, or any valid JSON in a known JSON column, is decoded string by string at any nesting depth -- valid nesting deeper than 100 is receipted json_depth_over_limit, not treated as malformed -- and kept text that is not such a document (log prefix, JSON-lines, truncated JSON, payload=, BOM prefix, form data, malformed or bare escapes) is whole-text JSON-unescaped up to 3 passes and searched, as is a decoded string carrying JSON text (JSON-in-JSON) or quoted text (a single quote in it, e.g. SQL/error text quoting 'Hello,\\nAnna' or Bob O\\'Example inside valid JSON), so a short original after a \\n/\\r/\\t escape refuses in all those shapes, while a literal escaped backslash-n inside a valid JSON document with no quote/structure around it still passes (the same text with no quote at all is a stated bound, as is a Windows path in JSON), and a literal backslash escape in plain or quoted text can false-refuse; refusals say hit=member_name for a decoded JSON member name, hit=value otherwise, never the text), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
     std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); bare leak-ok switches the search off for that whole kept column, leak-ok=`db`.`table`.`column` scopes it to that one source column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")
@@ -14229,7 +14284,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lex_mode: u64 = 0
     let lex_n: u64 = 0
     let disk_budget_arg: u64 = 0
-    let disk_below_estimate = false // v18 opt-in, see usage
+    let disk_below_estimate = false // v18 flag, v19 compat no-op
     let key_file = ""
     let ns_name = ""
     let init_db = ""
@@ -14249,8 +14304,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     || args[ai] == "--db-map"))) {
         let step: u64 = 2
         if args[ai] == "--disk-budget-below-estimate" {
-            // boolean opt-in (v18): no value; duplicated
-            // refuses like every other prefix option
+            // boolean compat flag (v18, no-op since v19):
+            // no value; duplicated refuses like every
+            // other prefix option
             if disk_below_estimate { usage(); return 2 }
             disk_below_estimate = true
             step = 1
@@ -14312,11 +14368,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         ai += step
     }
     if disk_below_estimate && disk_budget_arg == 0 {
-        // the opt-in waives preflight for an explicit
-        // budget; with no budget there is no cap to accept
+        // compat flag for an explicit budget; with no
+        // budget there is no stated cap for it to name
         // (the default is the estimate itself)
         std.sys.Stdio.eprintln(
-            "error: --disk-budget-below-estimate needs an explicit --disk-budget BYTES (closed; without one the budget is the preflight estimate)")
+            "error: --disk-budget-below-estimate needs an explicit --disk-budget BYTES (closed; it is a compatibility no-op -- an explicit budget is already the hard live cap, and without one the budget is the estimate)")
         usage()
         return 2
     }
@@ -14324,8 +14380,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         && lex_mode != 0 {
         // --chunk/--split: in-memory diagnostic, no spill
         // or live disk cap to enforce, so a stated budget
-        // (with or without the opt-in) refuses rather than
-        // being silently ignored
+        // (with or without the compat flag) refuses rather
+        // than being silently ignored
         usage()
         return 2
     }
@@ -14376,14 +14432,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             "error: --db-map renames --values/--snapshot output only (closed; a masked/copied dump keeps its database names)")
         return 2
     }
-    if disk_below_estimate && snapshot {
-        // snapshot --disk-budget is already a live cap only
-        // (no preflight refusal, no default budget), so the
-        // opt-in would claim a waiver that never happened
-        std.sys.Stdio.eprintln(
-            "error: --disk-budget-below-estimate is redundant with --snapshot (closed; a snapshot --disk-budget is already a live cap only, not refused preflight)")
-        return 2
-    }
+    // --snapshot + --disk-budget-below-estimate: accepted
+    // as the same compat no-op (v19; v18 refused it as
+    // redundant, but a no-op flag refusing in one mode
+    // only would be a trap -- the snapshot budget is the
+    // hard live cap either way, receipted as usual)
     if (mode == 0 || mode == 3)
         && (in_path == out_path
             || same_file(in_path.clone(), out_path.clone())) {

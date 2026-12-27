@@ -220,26 +220,45 @@ def main():
               ok, r.stderr.decode(errors="replace")[-400:])
 
     # --- 4: estimate uncapped decoded part ---
-    # preflight refuses before parsing, so a sparse 100 MiB
-    # input with a tiny budget names the estimate
-    big = FIX / "estimate-sparse.sql"
-    with open(big, "wb") as f:
-        f.truncate(100 * 1024 * 1024)
-    pf = FIX / "estimate-sparse.sql.policy"
+    # v19: an explicit budget is a live cap, never a
+    # preflight refusal, so the estimate is read off a
+    # default run's disk receipt. Input must be large
+    # enough that 18x input exceeds the old 192 MiB cap
+    # (>~11.2 MB): 320k short rows, ~12 MB in.
+    src = FIX / "estimate-uncapped.sql"
+    with open(src, "w") as f:
+        f.write("USE `synthetic`;\nCREATE TABLE `t` "
+                "(`name` varchar(100) COLLATE utf8mb4_bin, "
+                "`note` varchar(50)) ENGINE=InnoDB;\n")
+        for s0 in range(0, 320000, 10000):
+            rows = ",".join(
+                f"('user{i:06d}@example.test','n{i:06d}')"
+                for i in range(s0, s0 + 10000))
+            f.write(f"INSERT INTO `t` VALUES {rows};\n")
+    pf = FIX / "estimate-uncapped.sql.policy"
     pf.write_text(pol([("t", "name", "mask link=name"),
                        ("t", "note", "keep")]))
-    r = run(list(NS) + ["--disk-budget", "1", "--mask",
-                        str(pf), str(big),
-                        str(OUT / "estimate-sparse.out.sql")])
-    big.unlink()
-    m = re.search(rb"preflight estimate (\d+)", r.stderr)
-    in_size = 100 * 1024 * 1024
+    dst = OUT / "estimate-uncapped.out.sql"
+    if dst.exists():
+        dst.unlink()
+    r = run(list(NS) + ["--mask", str(pf), str(src),
+                        str(dst)])
+    m = re.search(rb"disk budget=(\d+) estimate=(\d+) "
+                  rb"peak_observed=(\d+)", r.stderr)
+    in_size = src.stat().st_size
     want = (6 * in_size + 8388608
-            + min(6 * in_size, 201326592) + 12 * in_size)  # v17
-    check("disk estimate decoded part uncapped (100 MiB)",
-          r.returncode == 2 and m
-          and int(m.group(1)) == want,
-          r.stderr.decode(errors="replace"))
+            + min(6 * in_size, 201326592)
+            + 18 * in_size)  # v19: 18x, uncapped
+    check("disk estimate decoded part uncapped 18x "
+          "(~12 MB input, 18x term over the old 192 MiB cap)",
+          r.returncode == 0 and m
+          and int(m.group(1)) == int(m.group(2)) == want
+          and 18 * in_size > 201326592
+          and int(m.group(3)) <= want,
+          r.stderr.decode(errors="replace")[-300:])
+    src.unlink()
+    if dst.exists():
+        dst.unlink()
 
     # --- 5: clean 1.1-1.4M rows pass default budget ---
     big_pol = "".join(

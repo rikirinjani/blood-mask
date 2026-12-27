@@ -2161,3 +2161,178 @@ pseudonyms still join.
   observed temp+spill bytes).
 - Disk estimate remains a heuristic; shapes past it
   refuse closed naming --disk-budget.
+
+## Round 19 — quoted-text leak, explicit budget live cap, 18x estimate (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. External review of
+v17/v18, three remaining items. Experimental, unaudited
+`std.crypto`, no absence claim. HMAC prefix stays
+`blood-mask/v6`, pseudonyms still join.
+
+### What was fixed
+
+- Quoted text inside valid JSON (leak): a short original
+  in SQL/error text quoted inside a valid JSON document
+  leaked (rc 0, reproduced here before the fix):
+  `{"sql":"insert into m values ('Hello,\\nAnna')"}`,
+  `{"error":"ValueError: 'Hello,\\nAnna'"}`, and a
+  `Bob O\\'Example` copy. The decoded JSON string entry
+  carried a backslash escape but none of the
+  whole-text-pass trigger bytes (`{`, `[`, `"`), so it
+  was searched only as decoded, where `Anna` sits inside
+  the longer token `\nAnna`. Fix as tested in review:
+  byte 39 (single quote) joins the trigger test in
+  `nested_unescape_passes`, so a decoded entry carrying
+  quoted text gets the same up-to-3 whole-text unescape
+  passes (both pipelines share the function, plain and
+  `--chunk`). Clean quoted text and a Windows path in
+  JSON (`{"path":"C:\\nanna..."}`) still pass; a quoted
+  path segment (`O'Brien\nAnna`) can false-refuse, the
+  safe side. The same text with no quote at all
+  (`{"t":"Hello,\\nAnna"}`) still passes -- documented
+  in README/help/receipt as a stated bound of the
+  level-aware decoding, pinned in gate19, not claimed
+  safe.
+- Explicit budget = live cap only: an explicit
+  `--disk-budget BYTES` is now simply the hard live cap
+  in every mode and is never refused preflight for
+  sitting below the conservative estimate (the v18
+  opt-in form, made the default semantics). No budget
+  still means the estimate; `--snapshot` still has no
+  default. Checkpoint observation, reserve-before-write,
+  atomic temp+rename output and spill cleanup are
+  unchanged, so a budget between the actual peak and
+  the estimate passes and a budget below the peak
+  refuses cleanly mid-run (sentinel untouched, cleaned).
+  Receipt: a below-estimate explicit budget is noted
+  `below_estimate_budget=live_cap` beside
+  budget/estimate/`peak_observed`; a live-cap refusal
+  notes it too and now names the estimate.
+  `--disk-budget-below-estimate` is kept accepted for
+  compatibility as a documented no-op: it changes no
+  enforcement, the receipt still notes
+  `below_estimate_opt_in=used/unused` when it is given,
+  and it is now accepted with `--snapshot` too (a no-op
+  flag refusing in one mode only would be a trap; v18
+  refused it there as redundant). It still needs an
+  explicit `--disk-budget`, refuses duplicated, and
+  refuses with `--chunk`/`--split` (a stated budget
+  there cannot be enforced). No safety invariant breaks:
+  the estimate was never a bound on actual free space
+  (Blood std has no free-space query) -- it only gated
+  starting; the live cap is the enforcement either way,
+  and the default budget is unchanged in kind.
+- Estimate 12x -> 18x: the masked+kept term of the
+  default estimate is 18x input, for wider-script
+  (Cyrillic/Arabic) names whose multi-byte needles spill
+  more per input byte. Independent review measured,
+  under the 12x-term default: 8M rows (757 MB in)
+  passing at 58 MiB RSS / 6.9 GB disk peak (~50% of
+  that default); 4M accented rows (437 MB in) passing
+  at 70 MiB RSS / 7.6 GB peak (~95% -- the thin margin
+  behind the raise); 1M short rows with a NULL note
+  (53 MB in) passing with a 757 MB peak (~65%). README
+  states those sizes as independent-review measured
+  (no names), replacing the earlier not-re-run wording,
+  and the gate17 1M shapes are now 50.0% / 62.8% of
+  their defaults. Only the keep+non-keep term changes:
+  copy/values/snapshot estimates are unchanged, and
+  raising the term only raises the default -- an
+  explicit budget no longer has a bar to clear.
+
+### Gate results
+
+- blood check ok; blood test 30/30 (9 executed, 21
+  cached; asserts now pin `disk_budget_for`: explicit
+  budget kept below/at/above the estimate, no budget =
+  estimate, snapshot no default, compat-flag
+  used/unused distinction).
+- gate19 **67/67**: quoted-sql/error (`\n`/`\r`/`\t`),
+  Bob O'Example (bare and SQL-quoted), accented José
+  and quoted member-name shapes refuse plain and
+  `--chunk` (sentinel untouched, `hit=value`, original
+  absent from stderr), known-JSON-column shape too;
+  clean quoted text, longer-word, Windows-path-in-JSON,
+  quoted-path-clean and the no-quote bound pass plain
+  and `--chunk`. Estimate formulas exact (keep+nonkeep
+  base+18x, no-keep base, scoped +per-source, Cyrillic
+  name, copy/values/snapshot unchanged); explicit
+  below-estimate budget passes receipted live_cap with
+  output identical to plain, compat flag passes
+  receipted used with identical output, tiny budget
+  refuses on the live cap naming the estimate. Scale:
+  1M short rows (59,002,645 B in) default estimate
+  1,625,778,680 B, peak 813,002,645 B (50.0%); explicit
+  900,000,000 B budget (below estimate, no flag) passes
+  as the live cap (originals absent, kept notes
+  present); explicit 500,000,000 B stops cleanly on the
+  live cap (sentinel untouched, no leftovers, no
+  preflight wording). Help/README checks included.
+- Updated gates: gate4 (tiny budget = live-cap refusal,
+  18x estimate, wide shape explicit budget at the old
+  12x estimate refuses mid-run), gate12 (18x estimate),
+  gate13 (uncapped estimate read off a default run's
+  receipt on ~12 MB input instead of a sparse-file
+  preflight refusal), gate17 (18x formulas, explicit
+  tiny/estimate-1/at-estimate live-cap semantics, both
+  1M shapes on the 18x default), gate18 (below-estimate
+  without flag passes receipted live_cap in
+  mask/copy/values/check, snapshot + compat flag
+  accepted, 18x estimate; 39 checks).
+- blood lint rc 1 (321 advice/warning lines, same count
+  as v18).
+- All gates re-run on the final binary: gate 14/14
+  refused+sentinel, gate2 55/55, gate3 30/30, gate4
+  21/21, gate5 30/30, gate6 23/23, gate7 32/32, gate8
+  17/17, gate9 35/35, gate10 25/25, gate11 43/43,
+  gate12 38/38, gate13 33/33, gate14 64/64, gate15
+  98/98, gate16 170/170, gate17 54/54 (short-1m peak
+  813,002,645 B = 50.0% of the 1,625,778,680 B default;
+  accent-json-1m peak 1,607,832,415 B = 62.8% of
+  2,561,778,416 B), gate18 39/39, gate19 67/67.
+  (First gate13/gate17 runs caught two gate-script
+  bugs -- an input too small for the uncapped-term
+  assertion and an unconditional unlink -- fixed in the
+  gates and re-run green; no binary change.)
+- Files: `main.blood` (v19 header, byte-39 trigger,
+  live-cap budget selection + receipt/refusal notes,
+  18x term, usage/help), `main_tests.blood` (budget
+  selection asserts), `gate19.py` (new), `gate4.py`,
+  `gate12.py`, `gate13.py`, `gate17.py`, `gate18.py`
+  (semantics/estimate updates), `README.md` (quoted-text
+  leak + no-quote bound, live-cap budget + compat flag,
+  18x term, independent-review sizes, gate19 line),
+  `DESIGN.md` (round 19 notes), `REPORT.md`, rebuilt
+  `mask` binary, generated `fixtures19/`/`out19/` gate
+  artefacts (plus regenerated prior-gate artefacts).
+  Nothing else touched; no push, no Common Room post.
+
+### Failed / untested / not taken (v19)
+
+- The no-quote bound stands: `{"t":"Hello,\\nAnna"}`
+  inside valid JSON still passes, as does any escaped
+  copy with no quote/structure trigger in the decoded
+  entry. Documented in README/help/receipt and pinned
+  in gate19; closing it would mean unescaping every
+  decoded entry, which would false-refuse the literal
+  escaped-backslash-n and Windows-path shapes the
+  level-aware decoding exists to pass.
+- The estimate remains a heuristic, not a bound:
+  shapes past the 18x default refuse closed on the live
+  cap naming `--disk-budget`; an explicit budget below
+  the actual peak likewise refuses mid-run (closed,
+  output untouched), so budgeting from another shape's
+  peak still needs margin.
+- `--disk-budget-below-estimate` without an explicit
+  `--disk-budget` still refuses (no stated cap for the
+  compat flag to name); duplicated flag/budget and
+  `--chunk`/`--split` with a stated budget still refuse.
+- Not re-run here: the independent-review 8M/4M/1M
+  shapes at their sizes (stated in README as measured
+  in review under the 12x default; gate19 re-pins the
+  mechanism at 1M rows and gate17 both 1M shapes on the
+  18x default), any real-server load (no MariaDB/MySQL
+  on this machine, as before), and a genuinely full
+  disk (no free-space query in Blood std; the live cap
+  is observed temp+spill bytes).

@@ -1,0 +1,5 @@
+`synthetic`.`t`.`id` mask link=id
+`synthetic`.`t`.`email` mask link=email
+`synthetic`.`t`.`phone` mask link=phone
+`synthetic`.`t`.`city` mask link=city
+`synthetic`.`t`.`note` keep

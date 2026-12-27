@@ -4,7 +4,7 @@
 Synthetic data only. Checks: spill privacy (0700 work dir /
 0600 files observed live, killed run leaves private stale dir,
 cleanup on success/refusal/write failure), disk budget
-(preflight refusal creates nothing, mid-run exceed refuses,
+(explicit budget is a live cap, mid-run exceed refuses,
 peak reported), 16 MiB literal RSS under 50 MiB, CHECK
 constraint refusal by name with check-ok opt-out, fake
 length/alphabet short-column refusal at CREATE time, Bloom
@@ -181,14 +181,16 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     dst.write_bytes(sentinel)
     before = leftovers(OUT)
     r = run(["--disk-budget", "100", "--mask", str(polp), str(src), str(dst)])
-    check("disk: budget below preflight estimate refuses, nothing created",
+    check("disk: explicit budget below estimate is a live cap "
+          "(tiny budget refuses on live temp/spill, dest untouched)",
           r.returncode != 0 and dst.read_bytes() == sentinel
           and leftovers(OUT) == before
-          and b"below preflight estimate" in r.stderr,
+          and b"disk budget exceeded" in r.stderr
+          and b"below_estimate_budget=live_cap" in r.stderr,
           r.stderr.decode().strip())
     _in = len(SMALL_SQL.encode())
     est = (6 * _in + 8388608 + min(6 * _in, 201326592)
-           + 12 * _in)  # keep+mask allowance (v17: 12x)
+           + 18 * _in)  # keep+mask allowance (v19: 18x)
     r = run(["--disk-budget", str(est), "--mask", str(polp), str(src),
              str(dst)])
     m = re.search(rb"disk budget=(\d+) estimate=(\d+) peak_observed=(\d+)",
@@ -198,7 +200,9 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           and int(m.group(2)) == est and not leftovers(OUT),
           r.stderr.decode().strip().splitlines()[0] if r.stderr else "")
     # mid-run exceed: many tiny masked values, live temp+spill is
-    # ~27x input, over even the v17 12x keep+mask estimate
+    # ~27x input; an explicit budget at the old v17 12x-term
+    # estimate is a live cap below the v19 18x estimate and
+    # still refuses mid-run (not preflight)
     ncols, nrows = 40, 20000
     cols = ", ".join(f"`c{i}` varchar(50) COLLATE utf8mb4_general_ci"
                      for i in range(ncols))
@@ -216,7 +220,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     dst.write_bytes(sentinel)
     _win = len(wide_sql.encode())
     budget = (6 * _win + 8388608 + min(6 * _win, 201326592)
-              + 12 * _win)  # v17 keep+mask allowance
+              + 12 * _win)  # explicit live cap at old 12x estimate
     r = run(["--disk-budget", str(budget), "--mask", str(polp), str(src),
              str(dst)])
     check("disk: mid-run live spill over budget refuses, dest untouched",
