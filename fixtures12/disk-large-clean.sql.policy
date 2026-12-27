@@ -1,0 +1,10 @@
+`synthetic`.`t`.`c0` mask link=c0
+`synthetic`.`t`.`c1` mask link=c1
+`synthetic`.`t`.`c2` mask link=c2
+`synthetic`.`t`.`c3` mask link=c3
+`synthetic`.`t`.`c4` mask link=c4
+`synthetic`.`t`.`c5` mask link=c5
+`synthetic`.`t`.`c6` mask link=c6
+`synthetic`.`t`.`c7` mask link=c7
+`synthetic`.`t`.`born` null
+`synthetic`.`t`.`note` keep leak-ok=`synthetic`.`t`.`born`

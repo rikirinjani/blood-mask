@@ -1197,3 +1197,120 @@ snapshot as Delta v2; README had no what/how/can't up top.
   column (bounded by policy size, spill-counted).
 - Bare leak-ok kept for compatibility; deprecating it is a
   reviewer/Yda call, not taken here. Lint advice not cleaned.
+
+## Round 12 — scoped suffix, disk estimate, leak copies (2026-12-27)
+
+### What was fixed
+
+- Scoped leak-ok suffix bypass: the AC automaton kept only
+  the longest terminal at a node, so a shorter original from
+  another source that is a suffix of a longer scoped-allowed
+  original ending at the same byte was never evaluated
+  (`Alice Exampleton` allowed for `name`, `Exampleton` from
+  `code` standing inside it passed raw, decoded and
+  --chunk). Terminals are now own-node only with an
+  `out_link` chain to the nearest terminal failure ancestor
+  (differing-source suffix terminals marked in the build);
+  both AC callers enumerate every needle ending at a
+  position, longest first, judge each on its own source, and
+  count one leak per end position attributed to the longest
+  unsuppressed needle. The spill length+hash join already
+  evaluated each candidate length and is covered by a 30k
+  spill test; both sources allowed passes in every pipeline.
+- Disk budget: the preflight estimate now counts decoded
+  kept values, the second raw-originals needle set and
+  24-byte span records (up to 3x input, capped 192 MiB, only
+  when the policy has both keep and non-keep columns), plus
+  per-source needle duplication only when a scoped
+  `leak-ok=` is present (up to 2x input, capped 128 MiB);
+  needle staging dedups by value within a partition when no
+  scoped allowance exists. A clean large-ish synthetic shape
+  that passed the old estimate mid-run (8 masked columns
+  sharing values + nulled date + scoped hex notes, 100k
+  rows, 15.3 MB in, peak_observed 215,127,726) now passes
+  the default budget (estimate 268,496,564); gate12 runs the
+  60k-row form. The long-needle Bloom join gains a second
+  (length + whole-needle hash) Bloom filter checked before a
+  24-byte candidate record is written, so prefix hits x
+  distinct needle lengths no longer spill quadratic records
+  (60k prefix-hit notes x 30 lengths: peak 22,538,105 on
+  7,207,934 input; a whole original in such a note still
+  refuses, no false negative).
+- MariaDB 11.8 NOTE_VERBOSITY: the exact header line
+  `/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */`
+  is allowed, with the closing restore line
+  `/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */`
+  guessed symmetric to the header and untested against a
+  real 11.8 dump on this machine (synthetic fixture only;
+  value/version/payload/`/*!` variants refuse).
+- Leak copies: a binary column nulled from an unsigned
+  `0x..`/`0b..` literal needles the decoded bytes beside the
+  hex text; a short original after a JSON `\n`/`\t` escape
+  is at a word boundary (kept JSON and comment copies
+  refuse, longer-word control still passes); the JSON `\/`
+  form (and its SQL-escaped spellings) is always staged when
+  the original contains a slash; a nulled trailing-space
+  value is also searched trimmed (scoped allowance for that
+  source still applies).
+- README: production warning at the top, round history and
+  reviewer names removed, disk-estimate/Bloom/NOTE_VERBOSITY
+  (closing untested) and leak-copy bounds stated. HMAC
+  prefix stays blood-mask/v6; fakes join with v6-v11.
+
+### Gate results
+
+- blood check ok; blood test 25/25 (new v12 unit test:
+  suffix chain enumeration, slash modes, boundary escapes,
+  null extras, NOTE_VERBOSITY exactness); blood lint advice
+  only (needless_clone, pre-existing style, rc 1).
+- gate 20+14, gate2 55/55, gate3 30/30, gate4 21/21
+  (estimate formula updated), gate5 30/30, gate6 23/23
+  (1M phones 7.3 s, isolated RSS 19.8 MiB), gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 25/25, gate12 **38/38**.
+- gate11 38/39 in this tree: the one failure is the
+  snapshot check expecting a Delta v3 stream header while
+  concurrent Delta v4 / --db-map work in the same workspace
+  already emits `!blood-delta-stream 4`; not a v12 change.
+  That work also landed mid-round in main.blood; only its
+  compile blockers (move parameters, test call arity) were
+  touched here so the tree builds.
+
+### Failed / untested / not taken (v12)
+
+- NOTE_VERBOSITY closing line guessed symmetric, untested
+  on a real MariaDB 11.8 dump/server (none on this machine);
+  no local MariaDB/MySQL load gate, as before.
+- Disk estimate remains a heuristic: extreme tiny-value
+  shapes past it still refuse closed naming --disk-budget
+  (gate4 wide / gate6 crafted exceed still refuse mid-run).
+- Second Bloom filter adds up to 12 MiB adaptive memory on
+  the long-needle join (released before exact verification).
+
+### Delta v4 snapshot producer (concurrent with v12)
+
+- `--snapshot` now emits the Delta v4 stream (header/receipt
+  4, parser pin unchanged blood-mask/9): schema `extras`
+  field with `engine=<name>` (absent = innodb) and per-table
+  unmodeled-presence tokens (check_constraints,
+  generated_columns, column_comments, on_update,
+  table_options, table_comment, partitioning); FK groups
+  carry `hex(name|on_delete|on_update|match)#` meta with
+  absent/RESTRICT/NO ACTION normalised alike.
+- Descriptor normalisation: collation only on text types;
+  defaults folded by column type (quote/paren spellings,
+  CURRENT_TIMESTAMP family, text/blob/json DEFAULT NULL,
+  BIT hex/binary/number). Fingerprints only, as before.
+- `--db NAME` aliases `--database NAME`; `--db-map OLD=NEW`
+  (repeatable) renames a database in --values/--snapshot
+  output only, refuses in other modes.
+- Snapshot disk: no default budget (budget=0), advisory
+  estimate 24x input + 16 MiB, explicit --disk-budget is a
+  live cap (no preflight refusal below estimate). Short-row
+  long-name snapshots that refused under 6x+16MiB now pass.
+- Touched, snapshot/CLI/disk-estimate sections of main.blood
+  only, plus gate11 snapshot checks and the README snapshot
+  section. Verified via blood-delta gate.py mask-v4 cases
+  (CHECK-only incomplete, false-schema spellings identical,
+  FK meta, unique fallback, db/db-map, short-row disk) and
+  gate11. The v12 note above about gate11's v3 expectation
+  is superseded: gate11 now checks v4.

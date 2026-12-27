@@ -1,0 +1,2 @@
+`synthetic`.`t`.`name` null
+`synthetic`.`t`.`note` keep leak-ok=`synthetic`.`t`.`name`

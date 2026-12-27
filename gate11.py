@@ -11,7 +11,7 @@ refusal; keep leak-ok=`db`.`t`.`c` scopes the allowance to
 one source column (other sources still refuse, in streaming,
 --chunk, INSERT SET, decoded hex kept values, and at spill /
 Bloom scale; a multi-source original is never scoped-
-suppressed); README top what/how/can't and Delta v3 snapshot
+suppressed); README top what/how/can't and Delta v4 snapshot
 descriptors match the binary.
 """
 import os
@@ -408,7 +408,7 @@ def main():
           and dst.read_bytes() == b"SENTINEL",
           r.stderr.decode(errors="replace")[-400:])
 
-    # --- snapshot v3 descriptors match README claims ---
+    # --- snapshot v4 descriptors match README claims ---
     snap_sql = ("USE `synthetic`;\nCREATE TABLE `t` "
                 "(`id` bigint NOT NULL AUTO_INCREMENT, "
                 "`state` enum('a','b') DEFAULT 'a', "
@@ -417,7 +417,7 @@ def main():
                 "UNIQUE KEY `uq_email` (`email`)) "
                 "ENGINE=InnoDB;\n"
                 "INSERT INTO `t` VALUES (1,'a','x@y.test');\n")
-    src, _pf = write("snapshot-v3", snap_sql, "")
+    src, _pf = write("snapshot-v4", snap_sql, "")
     r = run(["--snapshot", str(src)])
     out = r.stdout.decode(errors="replace")
     schema = [ln for ln in out.splitlines()
@@ -433,11 +433,13 @@ def main():
                        for x in indexes.split(";"))
     else:
         idx = ""
-    check("snapshot Delta v3 stream + receipt + descriptors "
-          "(members/default/auto_increment/indexes)",
+    extras = schema[0].split("\t")[7] if schema else ""
+    check("snapshot Delta v4 stream + receipt + descriptors "
+          "(members/default/auto_increment/indexes/extras)",
           r.returncode == 0
-          and out.startswith("!blood-delta-stream\t3\t")
-          and "\n!receipt\t3\tparser=blood-mask/9\t" in out
+          and out.startswith("!blood-delta-stream\t4\t")
+          and "\n!receipt\t4\tparser=blood-mask/9\t" in out
+          and extras == "engine=innodb"
           and "members=2:sha256:" in desc
           and "default=string:sha256:" in desc
           and "auto_increment" in desc
@@ -456,10 +458,28 @@ def main():
           and "## Can't" in top and "--copy" in top
           and "leak-ok=" in readme
           and "whole_value_leak_search_only" in readme)
-    check("README snapshot is Delta v3, no v2 stream claim",
-          "Delta v3" in readme
-          and "!blood-delta-stream<TAB>3" in readme
-          and "!receipt<TAB>3" in readme
+    # v4 extras: CHECK presence token; --db-map renames
+    chk_sql = ("USE `old`;\nCREATE TABLE `t` "
+               "(`id` int PRIMARY KEY, `v` int, "
+               "CHECK (`v` > 0));\n"
+               "INSERT INTO `t` VALUES (1,7);\n")
+    src, _pf = write("snapshot-v4-check", chk_sql, "")
+    r = run(["--db-map", "old=new", "--snapshot", str(src)])
+    out = r.stdout.decode(errors="replace")
+    schema = [ln for ln in out.splitlines()
+              if ln.startswith("!schema\t")]
+    check("snapshot v4 CHECK extras + --db-map rename",
+          r.returncode == 0 and schema
+          and schema[0].split("\t")[1] == b"new".hex()
+          and "check_constraints"
+              in schema[0].split("\t")[7]
+          and "budget=0" in r.stderr.decode(
+              errors="replace"),
+          out[:400] + r.stderr.decode(errors="replace")[-200:])
+    check("README snapshot is Delta v4, no v2 stream claim",
+          "Delta v4" in readme
+          and "!blood-delta-stream<TAB>4" in readme
+          and "!receipt<TAB>4" in readme
           and "Delta v2" not in readme
           and "blood-delta-stream<TAB>2" not in readme)
 

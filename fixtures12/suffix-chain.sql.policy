@@ -1,0 +1,4 @@
+`synthetic`.`t`.`name` mask link=name
+`synthetic`.`t`.`code` mask link=code
+`synthetic`.`t`.`tag` marker
+`synthetic`.`t`.`note` keep leak-ok=`synthetic`.`t`.`name` leak-ok=`synthetic`.`t`.`code`

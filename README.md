@@ -1,5 +1,13 @@
 # blood-mask
 
+> **WARNING -- NOT PRODUCTION-SAFE.** Experimental, local-only
+> tool. Blood `std.crypto` is unaudited upstream, pseudonyms
+> are deterministic under the key (not anonymity), and the
+> leak search is bounded (whole values only, see Can't).
+> Develop and test only on synthetic dumps, never a real one,
+> and do not share a masked dump on the strength of this
+> tool alone.
+
 ## What
 
 A lossless mysqldump parser in Blood 0.0.22 with a
@@ -8,7 +16,7 @@ qualified per-column policy, it writes a masked dump (HMAC
 pseudonyms that keep joins, `null`/`fixed:` for dates and
 numbers, explicit `keep` for the rest), or refuses and writes
 nothing. It also emits a parsed-value oracle (`--values`) and
-a Delta v3 snapshot stream (`--snapshot`) for blood-delta.
+a Delta v4 snapshot stream (`--snapshot`) for blood-delta.
 Local only, synthetic dumps only in development; experimental,
 not production-safe (unaudited Blood std.crypto).
 
@@ -19,10 +27,10 @@ not production-safe (unaudited Blood std.crypto).
 ./mask --copy IN.sql OUT.sql          # explicit identical UNMASKED copy (parse + re-emit, warns)
 ./mask --check IN.sql                 # parse only, write nothing
 ./mask --values IN.sql                # parsed row values, hex TSV
-./mask --snapshot IN.sql              # Delta v3 stream
+./mask --snapshot IN.sql              # Delta v4 stream
 ```
 
-Plain `./mask IN.sql OUT.sql` refuses (round 11): an identical
+Plain `./mask IN.sql OUT.sql` refuses: an identical
 unmasked copy must be asked for with `--copy`, so a forgotten
 `--mask` cannot silently ship the original. Every column needs
 an explicit policy disposition; after masking, a whole-file
@@ -57,73 +65,19 @@ warning for every kept text column.
   diagnostic, not for real dumps. No MariaDB/MySQL load gate
   runs on this machine (see Known limits).
 
-Round 11 (external review) makes plain `IN OUT` refuse in
-favour of explicit `--copy`, receipts every kept text column
-with the whole-value-only warning, keeps null/fixed/marker
-originals in the leak search with `source_action=` in the
-refusal, and adds scoped `keep leak-ok=`db`.`table`.`column``
-(originals of that one source column may stand in this kept
-column; every other source still refuses, and a value that is
-an original of several source columns is never
-scoped-suppressed). Bare `keep leak-ok` remains and is
-receipted as allowing every source. HMAC prefix stays
-blood-mask/v6, so fakes still join.
-Round 3 is streaming/bounded-memory in normal mode (fixed buffers,
-token/statement caps, disk spill for distinct/needle records,
-temp-file output renamed only on success); round 4 adds a private
-0700 work directory with 0600 spill/temp files, an explicit disk
-budget with preflight estimate, CHECK-constraint and too-short-
-column refusal, and a 16 MiB literal mask under 50 MiB RSS.
-Round 5 (server gate passed on MariaDB 10.11 + MySQL 8.0.46)
-fixes ordinary-dump refusals: utf8mb4_0900_ai_ci normalisation,
-MariaDB longtext+json_valid JSON columns, per-link-group fake
-length, real mysqldump header/table forms, FOREIGN KEY policy
-checks, explicit link domains, and a private --key-file.
-Round 6 masks Duet's real server-written dumps, switches the
-fake to m-<base36> (len=15 carries 67 bits), takes the
-collation class out of the HMAC, and adds --namespace, a
-32-byte minimum key, and a key_id receipt. Round 7 measures
-memory per phase (the v6 78.9 MiB was a cumulative child-RSS
-artifact; isolated 1M phones peak 11.2 MiB, 8M 22.9 MiB),
-fixes leak-vs-own-fakes (span skipping, word boundary for
-short needles, column+count attribution, `keep leak-ok`),
-adds `null` / `fixed:VALUE` date/number dispositions, a
-32-hex key_id, and COMMENT refusal on masked columns
-without `keep-meta`. The HMAC prefix stays blood-mask/v6,
-so v6/v7 pseudonyms join. Round 8 closes the last
-constraint case: `fixed:`/`marker` on a PRIMARY/UNIQUE key
-column refuse at CREATE TABLE naming the key (one constant
-cannot load past row 2); `null` on a unique nullable column
-passes. Round 9 (source read and run by both reviewers)
-fixes the leak search's escaped-form blind spot (canonical
-escaped forms of each whole original are searched, and the
-trimmed normalised form for pad-space `_ci`), treats MariaDB
-`/*M! ... */` as executable (only the exact sandbox line
-passes; `/*+` hints refuse), gives spill partitions short
-counter names, makes long-needle verification a length+hash
-join partitioned by whole-needle hash (shared prefixes are
-neither quadratic nor one huge partition), refuses `mask`
-on a prefix-length PRIMARY/UNIQUE column at CREATE TABLE,
-and writes `--chunk`/`--split` output 0600 like normal mode.
-Round 10 closes the remaining kept-value encoding blind spot:
-a kept INSERT literal whose form transforms its bytes (mixed
-SQL escaping -- one quote `\'`, the next `''` -- `X'..'`/
-`B'..'`, unsigned `0x..`/`0b..`) is decoded with the `--values`
-decoder and the decoded kept values are searched against the
-raw masked originals, spilled to the private work directory
-under the same memory caps and disk budget; plain kept
-literals already stand contiguous in the raw output, so they
-need no second pass. The receipt counts
-`decoded_kept_values=`/`decoded_kept_bytes=`.
-HMAC-SHA256 is checked against RFC 4231 vectors and
-an independent Python computation, but Blood std.crypto is
-unaudited upstream: experimental, not production-safe.
-HMAC prefix stays blood-mask/v6, v6-v10 fakes join.
-`--chunk`/`--split` keep the v2 in-memory pipeline as a
-split-invariance diagnostic (not for real dumps: in memory, no
-spill privacy or disk budget; output is still 0600).
-Local only; develop/test only on synthetic dumps, never a real
-one. See `DESIGN.md` and `REPORT.md`.
+Normal mode streams with bounded memory (fixed buffers,
+token/statement caps, disk spill for distinct/needle records
+in a private 0700 work directory with 0600 files, an explicit
+disk budget with preflight estimate, temp-file output renamed
+only on success). Fakes are `m-<base36>` under an HMAC prefix
+of blood-mask/v6, so pseudonyms join across dumps under the
+same key, namespace, domain, length and normalisation
+configuration. HMAC-SHA256 is checked against RFC 4231
+vectors and an independent Python computation, but Blood
+std.crypto is unaudited upstream. `--chunk`/`--split` keep an
+in-memory pipeline as a split-invariance diagnostic (not for
+real dumps: in memory, no spill privacy or disk budget;
+output is still 0600). See `DESIGN.md` and `REPORT.md`.
 
 ## Use
 
@@ -134,21 +88,22 @@ blood build -o mask
 ./mask --copy IN.sql OUT.sql          # parse + re-emit; OUT identical to IN (UNMASKED, warns)
 ./mask --check IN.sql                 # parse only, write nothing
 ./mask --values IN.sql                # parsed row values, hex TSV (below)
-./mask --snapshot IN.sql              # Delta v3 stream (below)
+./mask --snapshot IN.sql              # Delta v4 stream (below)
 BLOOD_MASK_KEY=... ./mask --mask POLICY IN.sql OUT.sql
 ./mask --chunk 7 --values IN.sql      # incremental lexer, 7-byte pieces
 ./mask --split 123 --values IN.sql    # incremental lexer, one split point
-python3 gate.py                       # v1: 20 round-trip + 14 negatives
-python3 gate2.py                      # round 2: oracle/marker/policy/join
-python3 gate3.py                      # round 3: MariaDB oracle/collation/JSON/atomicity/spill
-python3 gate4.py                      # round 4: spill privacy/disk budget/CHECK/short column/literal RSS
-python3 gate5.py                      # round 5: real Maria/MySQL dumps/0900/FK/link/key-file/len
-python3 gate6.py                      # round 6: real server dumps/base36/namespace/key/kept-enum/GTID/disk/1M phones
-python3 gate7.py                      # round 7: memory phases/leak boundary+leak-ok/null+fixed/collation migration/key_id/comment
-python3 gate8.py                      # round 8: fixed/marker on PK/UNIQUE refuse, CHECK/FK-null receipt, Python HMAC
-python3 gate9.py                      # round 9: escaped/trailing-space leak, /*M! whitelist, spill names, shared-prefix join, prefix-unique, chunk 0600
-python3 gate10.py                     # round 10: decoded kept-value leak (mixed-escape + hex X'' kept note refuse, sentinel, scale RSS)
-python3 gate11.py                     # round 11: plain IN OUT refuses/--copy, kept-text receipt warnings, null/fixed leak source_action, scoped leak-ok=, snapshot v3 descriptors
+python3 gate.py                       # 20 round-trip + 14 negatives
+python3 gate2.py                      # oracle/marker/policy/join
+python3 gate3.py                      # MariaDB oracle/collation/JSON/atomicity/spill
+python3 gate4.py                      # spill privacy/disk budget/CHECK/short column/literal RSS
+python3 gate5.py                      # real Maria/MySQL dumps/0900/FK/link/key-file/len
+python3 gate6.py                      # real server dumps/base36/namespace/key/kept-enum/GTID/disk/1M phones
+python3 gate7.py                      # memory phases/leak boundary+leak-ok/null+fixed/collation migration/key_id/comment
+python3 gate8.py                      # fixed/marker on PK/UNIQUE refuse, CHECK/FK-null receipt, Python HMAC
+python3 gate9.py                      # escaped/trailing-space leak, /*M! whitelist, spill names, shared-prefix join, prefix-unique, chunk 0600
+python3 gate10.py                     # decoded kept-value leak (mixed-escape + hex X'' kept note refuse, sentinel, scale RSS)
+python3 gate11.py                     # plain IN OUT refuses/--copy, kept-text receipt warnings, null/fixed leak source_action, scoped leak-ok=, snapshot v4 descriptors
+python3 gate12.py                     # scoped suffix bypass, disk estimate/Bloom second filter, NOTE_VERBOSITY, leak copies
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 BLOOD_MASK_DEBUG_RSS=1 ./mask ...     # phase VmHWM to stderr
@@ -180,19 +135,19 @@ all decoded), `number` (raw token text), `bool` (`31`/`30`),
 `null` (value `-`) or `default` (value `-`). Empty string is
 `string` with an empty value field — distinct from NULL.
 
-## --snapshot (Delta v3 stream)
+## --snapshot (Delta v4 stream)
 
-Producer for blood-delta v3. Streaming only (`--chunk`/`--split`
+Producer for blood-delta v4. Streaming only (`--chunk`/`--split`
 with `--snapshot` refuses). Output is a versioned, schema-bearing,
 receipt-sealed stream (tab-separated; identifiers and descriptors
 hex-encoded):
 
 ```
-!blood-delta-stream<TAB>3<TAB>blood-mask<TAB>9
-!schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks<TAB>indexes
+!blood-delta-stream<TAB>4<TAB>blood-mask<TAB>9
+!schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks<TAB>indexes<TAB>extras
 !drop<TAB>db_hex<TAB>table_hex
 db_hex<TAB>table_hex<TAB>column_hex<TAB>row<TAB>kind<TAB>value_hex
-!receipt<TAB>3<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
+!receipt<TAB>4<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
 ```
 
 One `!schema` line per `CREATE TABLE`, in declaration order:
@@ -200,22 +155,41 @@ One `!schema` line per `CREATE TABLE`, in declaration order:
 or `-`, `fks` groups pairs
 `child_hex>refdb_hex.reftable_hex.refcol_hex` joined by `,`
 (groups separated by `;`, a multi-pair group is one composite
-FK, or `-`), and `indexes` is hex(index descriptor) joined by
-`;` or `-` (UNIQUE / INDEX / FULLTEXT / SPATIAL, inline and
-table-level, duplicates kept; the PRIMARY KEY is the `pk`
-field, not repeated there).
+FK, or `-`; each FK group is prefixed `hex(meta)#` with
+meta `name_hex|on_delete|on_update|match`, actions normalised
+so absent / RESTRICT / NO ACTION read alike), `indexes` is
+hex(index descriptor) joined by `;` or `-` (UNIQUE / INDEX /
+FULLTEXT / SPATIAL, inline and table-level, duplicates kept;
+the PRIMARY KEY is the `pk` field, not repeated there), and
+`extras` is comma tokens: `engine=<name>` (absent ENGINE
+reads as innodb) plus per-table unmodeled-presence tokens
+(`check_constraints`, `generated_columns`, `column_comments`,
+`on_update`, `table_options`, `table_comment`,
+`partitioning`). Presence only -- Delta reports
+`complete=false` / `full_schema_unknown=true` for such a
+table instead of an unqualified identical, and its
+`--strict` refuses. Column order is the `cols` order and is
+compared.
 
 Type descriptors are canonicalised only where the server treats
 spellings as the same type (integer display width dropped,
 bool/integer/numeric/serial aliases folded) and carry, in order:
 the type, enum/set `members=N:sha256:...`, length/scale where
 the type keeps it (char/varchar/binary/varbinary/bit/decimal/
-float/double), `unsigned`, `notnull`, `collate=...`,
-`auto_increment`, and the DEFAULT descriptor
-(`default=null`, `default=bool:true/false`,
-`default=number:<canonical>`, or
-`default=string:sha256:...` / `default=bytes:sha256:...` /
-`default=expr:sha256:...` / `default=unknown`). Index
+float/double), `unsigned`, `notnull`, `collate=...` (text
+types only -- an inherited table collation on an int/blob
+column is not carried), `auto_increment`, and the DEFAULT
+descriptor (`default=null`, `default=number:<canonical>`,
+`default=current_timestamp[(fsp)]`, or
+`default=string:sha256:...` /
+`default=expr:sha256:...` / `default=unknown`). Defaults are
+normalised by column type so server-equal spellings do not
+false-diff: `DEFAULT '7'` = `DEFAULT 7` on varchar and int,
+`DEFAULT ('abc')` = `DEFAULT 'abc'`,
+`CURRENT_TIMESTAMP` = `CURRENT_TIMESTAMP()` =
+`CURRENT_TIMESTAMP(0)` = `now()`, text/blob/json
+`DEFAULT NULL` reads as no default, and BIT defaults
+`b'101'` = `X'05'` = `0b101` = `5`. Index
 descriptors are `kind:name_hex_or_-:parts` with optional
 `:using=<engine>`, `:invisible`, and
 `:options=sha256:...`; functional index parts are
@@ -225,9 +199,10 @@ expressions, index options) are SHA-256 fingerprints of the
 decoded/normalised form, never the literal itself, so the
 stream carries no original schema literals while
 equal-rows-but-different-constraint snapshots still differ.
-CHECK constraints, generated columns, comments, ON UPDATE, FK
-names/actions, table options and partitioning are NOT modelled
-(Delta states `schema_scope=modeled_only`).
+CHECK contents, generated expressions, comment text,
+ON UPDATE expressions, table-option values and partitioning
+are NOT modelled, only their per-table presence (`extras`
+above); engine and FK names/actions ARE modelled.
 
 An empty created table is present in the schema and in the
 receipt row counts with 0 rows, so empty is distinguishable
@@ -249,10 +224,19 @@ count, schema-table count, and per-table row counts. It is
 appended only after the whole dump parsed successfully, and the
 stream is copied to stdout only then -- a refusal prints nothing,
 so a truncated or failed production cannot be mistaken for a
-complete snapshot. Disk budget: mode-2 (values/snapshot)
-preflight estimate is 6x input + 16 MiB (a 6M-row 4-column
-snapshot stream measured 5.4x its dump), `--disk-budget BYTES`
-overrides, live temp bytes are checkpoint-enforced closed.
+complete snapshot. Disk budget: `--snapshot` has NO default
+budget (`budget=0` in the stderr receipt) -- short rows in
+long-named tables expand the hex stream without a size-only
+bound (measured ~16x input; the advisory estimate printed is
+24x input + 16 MiB), so a default cap refused legitimate
+short-row snapshots. An explicit `--disk-budget BYTES` is a
+live cap on temp bytes, checkpoint-enforced closed, and is
+not refused preflight for sitting below the estimate.
+`--values` keeps its 6x + 16 MiB default. `--db NAME` is the
+short form of `--database NAME` (current database for a dump
+without `USE`, also for `--snapshot`); `--db-map OLD=NEW`
+(repeatable) renames a database in `--values`/`--snapshot`
+output only and refuses in mask/copy/check modes.
 
 ## --mask POLICY
 
@@ -370,8 +354,8 @@ escaped backtick):
   members on a non-keep column likewise need keep-meta;
   a DEFAULT on a non-keep column always refuses, and
   masking an enum column refuses.
-- Collation drives normalisation before the HMAC, per Duet's
-  measured rules (seq 721 MariaDB, seq 778 MySQL 8.0.46):
+- Collation drives normalisation before the HMAC, per rules
+  measured on MariaDB 10.11 and MySQL 8.0.46:
   tested PAD SPACE `_ci` collations
   (general/unicode/unicode_520/uca1400_ai) fold printable-ASCII
   case and trailing spaces; `general_nopad_ci` and MySQL 8's
@@ -407,9 +391,15 @@ escaped backtick):
   (including executable `/*!... SET SQL_MODE=... */` comments)
   all refuse. MariaDB executable comments `/*M! ... */` are
   conditional too: only the exact mariadb-dump sandbox line
-  (`/*M!999999\- enable the sandbox mode */`) passes, any
-  other `/*M!` payload refuses in every mode, and `/*+`
-  optimizer-hint comments refuse. After masking, a
+  (`/*M!999999\- enable the sandbox mode */`) and the exact
+  MariaDB 11.8 NOTE_VERBOSITY header line
+  (`/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */`)
+  with its closing restore line
+  (`/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */`)
+  pass; the closing form is guessed symmetric to the header
+  and is untested against a real 11.8 dump on this machine
+  (synthetic fixture only). Any other `/*M!` payload refuses
+  in every mode, and `/*+` optimizer-hint comments refuse. After masking, a
   case-insensitive (ASCII only) whole-file leak search looks
   for every distinct masked/marker/nulled/fixed original
   outside replacement spans and refuses, writing nothing, on
@@ -426,7 +416,12 @@ escaped backtick):
   `warning kept_text=... whole_value_leak_search_only`), in their raw form and in canonical escaped forms
   (SQL backslash escapes, doubled quotes, JSON escapes and
   JSON-inside-SQL), with the trimmed normalised form for
-  pad-space `_ci`. Kept INSERT values are also searched
+  pad-space `_ci` (the JSON `\/` form is always staged when
+  the original contains a slash). A binary column nulled
+  from an unsigned `0x..`/`0b..` literal is searched by its
+  decoded bytes as well as the hex text, and a nulled value
+  with trailing spaces is also searched trimmed. Kept INSERT
+  values are also searched
   decoded: a transformed kept literal (mixed SQL escaping,
   `X'..'`/`B'..'`, unsigned `0x..`/`0b..`, escaped
   `_binary'...'`) is decoded with the `--values` decoder and
@@ -445,7 +440,8 @@ escaped backtick):
   are searched in the raw output); non-ASCII case is not folded
   (`É` does not match `é`; accents are never folded). Short originals (4-7 bytes) need
   a word boundary (masked `Rose` with kept city `Rosemont`
-  passes; kept note `call Rose` refuses); long originals
+  passes; kept note `call Rose` refuses, as does `Rose`
+  standing after a JSON `\n`/`\t` escape); long originals
   (>=8 bytes) match anywhere. A short original embedded in a
   longer alphanumeric token is not caught. Bare
   `keep leak-ok` names one kept column whose values may
@@ -458,8 +454,11 @@ escaped backtick):
   source must be a mask/marker/null/fixed policy column)
   suppresses only that source column's originals inside this
   kept column -- every other source still refuses, in the raw
-  and decoded searches alike, and a value that is an original
-  of several source columns is never scoped-suppressed. The
+  and decoded searches alike, including a shorter original
+  from another source that is a suffix of an allowed longer
+  original ending at the same byte, and a value that is an
+  original of several source columns is never
+  scoped-suppressed. Allowing both sources passes. The
   receipt shows `leak_ok_scoped=`db`.`table`.`column`` per
   allowance. Prefer the scoped form: bare leak-ok switches
   the search off for the whole kept column. Originals under 4 bytes or bare SQL
@@ -474,7 +473,7 @@ escaped backtick):
 
 The `--copy` round-trip mode remains a parser only and makes
 no masking claim (it warns that the copy is unmasked); it
-still accepts e.g. trigger bodies so the v1 round-trip gate
+still accepts e.g. trigger bodies so the round-trip gate
 keeps covering them. Plain `IN.sql OUT.sql` without `--copy`
 or `--mask` refuses.
 
@@ -491,18 +490,26 @@ including simulated disk-write failure). A killed run leaves
 that 0700 directory behind, identifiable by name; a later run
 never auto-deletes it and no secure-erasure claim is made.
 Disk budget: `--disk-budget BYTES` (default = preflight
-estimate, mask 6x input + 8 MiB + a short-row allowance capped
-at 192 MiB) refuses before creating anything if below the
+estimate: mask 6x input + 8 MiB + a short-row allowance
+capped at 192 MiB, plus up to 3x input capped at 192 MiB for
+decoded kept values, the second raw-originals needle set and
+24-byte span records when the policy has both keep and
+non-keep columns, plus up to 2x input capped at 128 MiB for
+per-source needle duplication only when a scoped `leak-ok=`
+is present) refuses before creating anything if below the
 estimate (the refusal names the --disk-budget override), then
 live temp+spill bytes are observed at checkpoints, large
 appends reserve worst-case bytes before writing, and the run
 refuses past the budget; `peak_observed` is reported. Blood std has no
 free-space query, so preflight is budget vs estimate, not vs
 actual free space. Measured peak at 20 MiB input is ~5.3x
-input. Memory (isolated child RSS, v7): streaming base
+input. Memory (isolated child RSS): streaming base
 ~3.8 MiB; distinct/collision leaf maps bounded by the 1 MiB
 spill leaf; Bloom adaptive (~10 bits/needle worst-case,
-64 KiB floor, 12 MiB cap); AC needle batches capped at
+64 KiB floor, 12 MiB cap; the long-needle join runs a second
+length+hash Bloom filter, checked before a candidate record
+is written, so prefix hits do not spill quadratic records);
+AC needle batches capped at
 256 KiB; partition writers capped at 256 (16 KiB buffers);
 spill partition files are short counter names (`s<n>`) inside
 the work dir, so recursive splits cannot grow a name past
@@ -520,10 +527,12 @@ RSS. Declared caps refuse rather than exceed: token 17 MiB,
 statement 8 MiB/200k tokens, 1M pseudonyms or 1.5M needles
 per spill partition. `BLOOD_MASK_DEBUG_RSS=1` prints phase
 VmHWM (stream/distinct/collision/bloom/leak).
-No MariaDB/MySQL is available on this machine; Duet loaded
-the v4/v5 dumps on MariaDB 10.11.14 and MySQL 8.0.46 (0
-errors/warnings, HEX/distinct/pairs exact, seq 778/791).
-The v6 masked real-dump outputs in `fixtures6/` passed
-Duet's server gate (seq 803). The v7 date fixture
+No MariaDB/MySQL is available on this machine. Masked
+synthetic dumps have been loaded on MariaDB 10.11.14 and
+MySQL 8.0.46 with 0 errors/warnings and exact
+HEX/distinct/pairs, including the masked real-dump-shaped
+outputs in `fixtures6/`. The date fixture
 `fixtures7/date-v7.masked.sql` (synthetic only, CREATE lines
-included) awaits the same load. See `REPORT.md` round 7.
+included) awaits the same load, and the MariaDB 11.8
+NOTE_VERBOSITY closing line is untested against a real 11.8
+dump here (see above).

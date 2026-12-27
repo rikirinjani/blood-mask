@@ -186,8 +186,9 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           and leftovers(OUT) == before
           and b"below preflight estimate" in r.stderr,
           r.stderr.decode().strip())
-    est = (6 * len(SMALL_SQL.encode()) + 8388608
-           + min(6 * len(SMALL_SQL.encode()), 201326592))
+    _in = len(SMALL_SQL.encode())
+    est = (6 * _in + 8388608 + min(6 * _in, 201326592)
+           + min(3 * _in, 201326592))  # keep+mask allowance
     r = run(["--disk-budget", str(est), "--mask", str(polp), str(src),
              str(dst)])
     m = re.search(rb"disk budget=(\d+) estimate=(\d+) peak_observed=(\d+)",
@@ -213,8 +214,9 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     polp = write("wide.sql.policy", wide_pol)
     dst = OUT / "wide.out.sql"
     dst.write_bytes(sentinel)
-    budget = (6 * len(wide_sql.encode()) + 8388608
-              + min(6 * len(wide_sql.encode()), 201326592))
+    _win = len(wide_sql.encode())
+    budget = (6 * _win + 8388608 + min(6 * _win, 201326592)
+              + min(3 * _win, 201326592))
     r = run(["--disk-budget", str(budget), "--mask", str(polp), str(src),
              str(dst)])
     check("disk: mid-run live spill over budget refuses, dest untouched",

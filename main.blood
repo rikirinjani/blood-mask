@@ -1,6 +1,29 @@
 namespace mask
 
-// blood-mask v11 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v12 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v12: scoped leak-ok suffix bypass closed -- the AC scan
+// enumerates every terminal ending at one position (out_link
+// chain, differing-source suffix needles marked in the build),
+// so a shorter original from another source cannot hide
+// behind a longer scoped-allowed needle in the raw, decoded
+// or --chunk search (the spill length+hash join already
+// evaluated each candidate length; both-allowed still
+// passes). Disk estimate counts decoded kept values, the
+// second raw-originals set and 24-byte span records, plus
+// per-source needle duplication only when a scoped leak-ok=
+// is present (staging dedups by value otherwise), so a clean
+// large-ish synthetic dump passes the default budget; the
+// long-needle Bloom join gains a second (length+hash) filter
+// checked before a candidate record is written, so prefix
+// hits x distinct lengths no longer spill quadratic records.
+// MariaDB 11.8 NOTE_VERBOSITY header line allowed exact, with
+// its closing restore line guessed symmetric and untested
+// against a real 11.8 dump here. Leak copies: a binary column
+// nulled from 0x../0b.. needles the decoded bytes too, a
+// short original after a JSON \n/\t escape is at a boundary,
+// the JSON \/ form is always staged when the original has a
+// slash, and a nulled trailing-space value is also searched
+// trimmed. HMAC prefix stays blood-mask/v6: fakes join.
 // v11 (external review): plain IN OUT refuses -- an identical
 // unmasked copy now needs explicit --copy (and warns), so a
 // forgotten --mask cannot silently ship the original; the
@@ -562,13 +585,20 @@ fn sql_mode_ok(data: [u8], s: u64, e: u64) -> bool {
     !contains_upper(rest, 0, rest.len(), "SQL_MODE")
 }
 
-// The one MariaDB /*M! form mariadb-dump emits: the sandbox
-// line, byte-exact apart from whitespace before the close.
+// The MariaDB /*M! forms mariadb-dump emits, byte-exact apart
+// from whitespace before the close: the sandbox line, and
+// (v12, MariaDB 11.8) the NOTE_VERBOSITY header line
+//   /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY,
+//      NOTE_VERBOSITY=0 */;
+// with its closing restore line, guessed symmetric to the
+// header and NOT yet tested against a real 11.8 dump on this
+// machine (synthetic fixture only):
+//   /*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */;
 // Any other /*M! payload is executable SQL on MariaDB that
-// this parser has not modelled, so it refuses (v9).
-fn is_sandbox_cond(data: [u8], s: u64, e: u64) -> bool {
-    let want = std.bytes.of_str(
-        "/*M!999999\\- enable the sandbox mode")
+// this parser has not modelled, so it refuses.
+fn cond_exact(data: [u8], s: u64, e: u64, want_text: str)
+        -> bool {
+    let want = std.bytes.of_str(want_text)
     if e - s < want.len() + 2 { return false }
     for k in 0..want.len() {
         if data[s + k] != want[k] { return false }
@@ -576,6 +606,23 @@ fn is_sandbox_cond(data: [u8], s: u64, e: u64) -> bool {
     let p = s + want.len()
     while p < e - 2 && is_ws(data[p]) { p += 1 }
     p == e - 2 && data[e - 2] == 42 && data[e - 1] == 47
+}
+
+fn is_sandbox_cond(data: [u8], s: u64, e: u64) -> bool {
+    cond_exact(data, s, e,
+               "/*M!999999\\- enable the sandbox mode")
+}
+
+fn is_note_verbosity_cond(data: [u8], s: u64, e: u64) -> bool {
+    cond_exact(data, s, e,
+        "/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0")
+        || cond_exact(data, s, e,
+        "/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY")
+}
+
+fn is_allowed_maria_cond(data: [u8], s: u64, e: u64) -> bool {
+    is_sandbox_cond(data, s, e)
+        || is_note_verbosity_cond(data, s, e)
 }
 
 fn is_maria_cond(data: [u8], s: u64, e: u64) -> bool {
@@ -589,11 +636,11 @@ fn check_cond(data: [u8], starts: Vec<u64>, ends: Vec<u64>, t: u64,
               mut stats: Vec<u64>) -> (bool, u64, str) {
     let s = starts[t]
     if is_maria_cond(data, s, ends[t]) {
-        if is_sandbox_cond(data, s, ends[t]) {
+        if is_allowed_maria_cond(data, s, ends[t]) {
             return (true, 0, "")
         }
         return (false, s,
-                "/*M! executable comment not in whitelist (closed; only the mariadb-dump sandbox line passes)")
+                "/*M! executable comment not in whitelist (closed; only the mariadb-dump sandbox and NOTE_VERBOSITY lines pass)")
     }
     if ends[t] - s >= 3 && data[s + 2] == 43 {
         return (false, s,
@@ -991,9 +1038,11 @@ fn validate_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         }
     }
     let first = next_m(kinds, a, b)
-    // exact sandbox line may prefix a statement (v9)
+    // exact sandbox / NOTE_VERBOSITY line may prefix a
+    // statement (v9/v12)
     while first < b && kinds[first] == T_COND
-        && is_sandbox_cond(data, starts[first], ends[first]) {
+        && is_allowed_maria_cond(data, starts[first],
+                                 ends[first]) {
         first = next_m(kinds, first + 1, b)
     }
     if first >= b {
@@ -1552,10 +1601,24 @@ struct Ctx {
     // streaming spills them instead), leak-ok columns excluded
     kept_decoded: Vec<Vec<u8>>, kept_decoded_tags: Vec<u64>,
     key: str,
-    // --snapshot (Delta v3 stream): schema/drop lines queued by
+    // --snapshot (Delta v4 stream): schema/drop lines queued by
     // CREATE/DROP TABLE analysis, flushed by the streaming
-    // pipeline in statement order
-    snapshot: bool, snap_lines: Vec<str>, fk_grp: Vec<u64>
+    // pipeline in statement order. db_map_* (--db-map
+    // OLD=NEW) renames a database in --values/--snapshot
+    // output only; internal names and policy are untouched.
+    snapshot: bool, snap_lines: Vec<str>, fk_grp: Vec<u64>,
+    db_map_old: Vec<str>, db_map_new: Vec<str>
+}
+
+// Output database name under --db-map (first match wins, no
+// chaining), for --values/--snapshot emission points only.
+fn map_db_out(ctx: Ctx, db: str) -> str {
+    for i in 0..ctx.db_map_old.len() {
+        if ctx.db_map_old[i] == db {
+            return ctx.db_map_new[i].clone()
+        }
+    }
+    db.clone()
 }
 
 // Policy file: one disposition per line, fully qualified and
@@ -2072,7 +2135,7 @@ fn cond_inner_norm(data: [u8], s: u64, e: u64) -> str {
 // routines, DEFINER fragments and bare literals refuse (Duet 708:
 // originals sit in view conditions and routine bodies).
 fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
-    if is_sandbox_cond(data, s, e) { return true }
+    if is_allowed_maria_cond(data, s, e) { return true }
     if is_maria_cond(data, s, e) { return false }
     let norm = cond_inner_norm(data, s, e)
     if set_allowed(norm) { return true }
@@ -2673,8 +2736,19 @@ fn unique_key_cols(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (cols, labels, prefixes)
 }
 
-// --snapshot schema line for one CREATE TABLE (Delta v3):
+// --snapshot schema line for one CREATE TABLE (Delta v4):
 //   !schema <db_hex> <table_hex> <cols> <pk> <fks> <indexes>
+//           <extras>
+// extras: comma tokens, engine=<name> (absent ENGINE reads
+// as innodb) plus per-table UNMODELED PRESENCE tokens
+// (check_constraints, generated_columns, column_comments,
+// on_update, table_options, table_comment, partitioning)
+// or - when only the engine. Presence only: Delta reports
+// complete=false / full_schema_unknown=true for any such
+// table instead of an unqualified identical, and --strict
+// refuses. FK groups carry a hex(meta)# prefix:
+// name_hex|on_delete|on_update|match, actions normalised
+// (absent/RESTRICT/NO ACTION = no_action).
 // cols: name_hex:type_desc_hex,... in declaration order;
 // pk: name_hex,... or - ; fks: groups separated by ; with
 // pairs child_hex>refdb_hex.reftable_hex.refcol_hex joined
@@ -2692,9 +2766,11 @@ fn unique_key_cols(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // normalised form, never the literal itself: Delta output
 // must not carry original values, and a fingerprint still
 // makes equal-rows-but-different-constraint snapshots differ.
-// CHECK constraints, generated columns, comments, ON UPDATE,
-// FK names/actions, table options and partitioning are NOT
-// modelled; Delta states schema_scope=modeled_only.
+// CHECK contents, generated expressions, comment text,
+// ON UPDATE expressions, table-option values and
+// partitioning are NOT modelled, only their per-table
+// presence (extras); engine and FK names/actions ARE
+// modelled. Column order is the cols field order.
 
 fn snap_sha256_hex(msg: Vec<u8>) -> str {
     let h = std.crypto.Sha256.new()
@@ -2871,12 +2947,335 @@ fn snap_canon_number(negative: bool, raw: str) -> str {
     out
 }
 
+// Type families for snapshot descriptor normalisation
+// (Delta v4): collation only on text types, DEFAULT NULL
+// folded away where the server reads it as no default, and
+// default quoting folded by column type so DEFAULT '7',
+// DEFAULT 7 and DEFAULT ('7') do not false-diff.
+fn snap_is_text_typ(typ: str) -> bool {
+    typ == "char" || typ == "varchar" || typ == "tinytext"
+        || typ == "text" || typ == "mediumtext"
+        || typ == "longtext" || typ == "enum" || typ == "set"
+}
+
+fn snap_is_numeric_typ(typ: str) -> bool {
+    typ == "tinyint" || typ == "smallint" || typ == "mediumint"
+        || typ == "int" || typ == "bigint" || typ == "decimal"
+        || typ == "float" || typ == "double" || typ == "year"
+        || typ == "bit"
+}
+
+fn snap_default_null_folds(typ: str) -> bool {
+    snap_is_text_typ(typ) || typ == "binary"
+        || typ == "varbinary" || typ == "tinyblob"
+        || typ == "blob" || typ == "mediumblob"
+        || typ == "longblob" || typ == "json"
+}
+
+// " default=string:sha256:..." over decoded bytes (prefix
+// folded away: _utf8mb4'..', _binary'..', X'..' and '..'
+// with the same bytes are the same stored default).
+fn snap_string_default(decoded: Vec<u8>) -> str {
+    let buf: Vec<u8> = [58]
+    snap_push_len_prefixed(mut buf, decoded)
+    let out = " default=string:sha256:"
+    out.push(snap_sha256_hex(buf))
+    out
+}
+
+// Big-endian bytes as a canonical number default (BIT /
+// numeric hex-binary-string defaults: b'101' = X'05' =
+// 0b101 = 5). Exact decimal conversion, capped length.
+fn snap_bytes_number_default(decoded: Vec<u8>) -> str {
+    if decoded.len() > 64 {
+        return snap_string_default(decoded)
+    }
+    let digits: Vec<u8> = [48]
+    for i in 0..decoded.len() {
+        let carry: u64 = decoded[i].to_u64()
+        let j = digits.len()
+        while j > 0 {
+            j -= 1
+            let v = (digits[j] - 48).to_u64() * 256 + carry
+            digits[j] = (48 + v % 10).to_u8()
+            carry = v / 10
+        }
+        while carry > 0 {
+            let nd: Vec<u8> = [(48 + carry % 10).to_u8()]
+            for k in 0..digits.len() { nd.push(digits[k]) }
+            digits = nd
+            carry = carry / 10
+        }
+    }
+    let out = " default=number:"
+    out.push(snap_canon_number(false,
+        (try std.text.from_utf8(digits)).ok() ?? "0"))
+    out
+}
+
+// Is this decoded string a plain numeric literal spelling
+// (so '7' on a numeric column folds to DEFAULT 7)?
+fn snap_ascii_number(decoded: Vec<u8>) -> (bool, str) {
+    if decoded.len() == 0 || decoded.len() > 64 {
+        return (false, "")
+    }
+    let i: u64 = 0
+    if decoded[0] == 43 || decoded[0] == 45 { i = 1 }
+    let digits: u64 = 0
+    let dots: u64 = 0
+    while i < decoded.len() && decoded[i] != 101
+        && decoded[i] != 69 {
+        if is_digit(decoded[i]) { digits += 1 }
+        else if decoded[i] == 46 { dots += 1 }
+        else { return (false, "") }
+        i += 1
+    }
+    if digits == 0 || dots > 1 { return (false, "") }
+    if i < decoded.len() {
+        i += 1
+        if i < decoded.len()
+            && (decoded[i] == 43 || decoded[i] == 45) { i += 1 }
+        let edigits: u64 = 0
+        while i < decoded.len() {
+            if !is_digit(decoded[i]) { return (false, "") }
+            edigits += 1
+            i += 1
+        }
+        if edigits == 0 { return (false, "") }
+    }
+    (true, (try std.text.from_utf8(decoded)).ok() ?? "")
+}
+
+// One DEFAULT value starting at meaningful token v (bound
+// b), normalised by column type typ. Parenthesised literal
+// defaults unwrap one level: DEFAULT ('abc') reads as
+// DEFAULT 'abc', DEFAULT (CURRENT_TIMESTAMP) likewise;
+// a genuine expression stays fingerprinted.
+fn snap_default_value(data: [u8], kinds: Vec<u64>,
+                      starts: Vec<u64>, ends: Vec<u64>,
+                      v: u64, b: u64, typ: str) -> str {
+    if sym_is(data, kinds, starts, v, 40) {
+        let close = snap_matching_paren(data, kinds, starts, v, b)
+        if close < b {
+            let toks: Vec<u64> = []
+            for u in v + 1..close {
+                if !is_trivia(kinds[u]) { toks.push(u) }
+            }
+            let literal = false
+            if toks.len() == 1 {
+                literal = kinds[toks[0]] == T_STRING
+                    || kinds[toks[0]] == T_PREFIXED
+                    || kinds[toks[0]] == T_NUMBER
+                    || kinds[toks[0]] == T_WORD
+            } else if toks.len() == 2 {
+                literal = (sym_is(data, kinds, starts, toks[0], 45)
+                    || sym_is(data, kinds, starts, toks[0], 43))
+                    && kinds[toks[1]] == T_NUMBER
+            } else if toks.len() == 3 || toks.len() == 4 {
+                literal = kinds[toks[0]] == T_WORD
+                    && sym_is(data, kinds, starts, toks[1], 40)
+                    && sym_is(data, kinds, starts,
+                              toks[toks.len() - 1], 41)
+            }
+            if literal {
+                return snap_default_value(data, kinds, starts,
+                    ends, toks[0], close, typ.clone())
+            }
+        }
+        let end = if close < b { close + 1 } else { b }
+        let out = " default=expr:sha256:"
+        out.push(snap_sha256_hex(snap_norm_tokens(
+            data, kinds, starts, ends, v, end)))
+        return out
+    }
+    if sym_is(data, kinds, starts, v, 45)
+        || sym_is(data, kinds, starts, v, 43) {
+        let nx = next_m(kinds, v + 1, b)
+        if nx < b && kinds[nx] == T_NUMBER {
+            let raw = ident_text(data, kinds, starts, ends, nx)
+            if snap_is_text_typ(typ.clone())
+                && typ != "enum" && typ != "set" {
+                let bytes: Vec<u8> = []
+                if data[starts[v]] == 45 { bytes.push(45) }
+                let rb = std.bytes.of_str(raw)
+                for k in 0..rb.len() { bytes.push(rb[k]) }
+                return snap_string_default(bytes)
+            }
+            let out = " default=number:"
+            out.push(snap_canon_number(data[starts[v]] == 45, raw))
+            return out
+        }
+        return " default=unknown"
+    }
+    if kinds[v] == T_NUMBER {
+        let raw = ident_text(data, kinds, starts, ends, v)
+        let rb = std.bytes.of_str(raw.clone())
+        let is_hexbin = rb.len() > 2 && rb[0] == 48
+            && (rb[1] == 120 || rb[1] == 88
+                || rb[1] == 98 || rb[1] == 66)
+        if is_hexbin && (snap_is_numeric_typ(typ.clone())
+            || snap_is_text_typ(typ.clone())
+            || snap_default_null_folds(typ.clone())) {
+            let decoded = decode_hex_number(rb)
+            if snap_is_numeric_typ(typ.clone()) {
+                return snap_bytes_number_default(decoded)
+            }
+            return snap_string_default(decoded)
+        }
+        if snap_is_text_typ(typ.clone())
+            && typ != "enum" && typ != "set" {
+            return snap_string_default(rb)
+        }
+        let out = " default=number:"
+        out.push(snap_canon_number(false, raw))
+        return out
+    }
+    if kinds[v] == T_STRING || kinds[v] == T_PREFIXED {
+        let pfx = literal_prefix(data, starts[v], ends[v])
+        let (okd, decoded) = decode_string_token(
+            data, starts[v], ends[v])
+        if !okd {
+            let buf: Vec<u8> = []
+            let pb = std.bytes.of_str(pfx)
+            for i in 0..pb.len() { buf.push(pb[i]) }
+            buf.push(58)
+            let raw: Vec<u8> = []
+            for k in starts[v]..ends[v] { raw.push(data[k]) }
+            snap_push_len_prefixed(mut buf, raw)
+            let out = " default=string:sha256:"
+            out.push(snap_sha256_hex(buf))
+            return out
+        }
+        if pfx == "x" || pfx == "b" {
+            if snap_is_numeric_typ(typ.clone()) {
+                return snap_bytes_number_default(decoded)
+            }
+            return snap_string_default(decoded)
+        }
+        if typ == "bit" {
+            // a string default on BIT is its bytes
+            // ('\x05' = 5, '5' = 53), like the value rule
+            return snap_bytes_number_default(decoded)
+        }
+        if snap_is_numeric_typ(typ.clone()) {
+            let (isnum, raw) = snap_ascii_number(decoded.clone())
+            if isnum {
+                let neg = raw.len() > 0
+                    && std.bytes.of_str(raw.clone())[0] == 45
+                let body = if neg || (raw.len() > 0
+                    && std.bytes.of_str(raw.clone())[0] == 43) {
+                    raw[1..raw.len()].clone()
+                } else { raw }
+                let out = " default=number:"
+                out.push(snap_canon_number(neg, body))
+                return out
+            }
+        }
+        return snap_string_default(decoded)
+    }
+    if word_is(data, kinds, starts, ends, v, "NULL") {
+        if snap_default_null_folds(typ.clone()) { return "" }
+        return " default=null"
+    }
+    if word_is(data, kinds, starts, ends, v, "TRUE")
+        || word_is(data, kinds, starts, ends, v, "FALSE") {
+        let one = word_is(data, kinds, starts, ends, v, "TRUE")
+        if snap_is_text_typ(typ.clone())
+            && typ != "enum" && typ != "set" {
+            return snap_string_default(if one { [49] } else { [48] })
+        }
+        let out = " default=number:"
+        out.push(snap_canon_number(false,
+            if one { "1" } else { "0" }))
+        return out
+    }
+    // CURRENT_TIMESTAMP family: CURRENT_TIMESTAMP[(0)],
+    // NOW(), LOCALTIMESTAMP[(0)], LOCALTIME[(0)] are one
+    // default; a fractional-seconds precision is kept.
+    // CURRENT_DATE / CURRENT_TIME fold their empty parens.
+    let fam = ""
+    if word_is(data, kinds, starts, ends, v, "CURRENT_TIMESTAMP")
+        || word_is(data, kinds, starts, ends, v, "NOW")
+        || word_is(data, kinds, starts, ends, v, "LOCALTIMESTAMP")
+        || word_is(data, kinds, starts, ends, v, "LOCALTIME") {
+        fam = "current_timestamp"
+    } else if word_is(data, kinds, starts, ends, v,
+                      "CURRENT_DATE") {
+        fam = "current_date"
+    } else if word_is(data, kinds, starts, ends, v,
+                      "CURRENT_TIME") {
+        fam = "current_time"
+    }
+    if fam != "" {
+        let nx = next_m(kinds, v + 1, b)
+        if nx >= b || !sym_is(data, kinds, starts, nx, 40) {
+            let out = " default="
+            out.push(fam.clone())
+            return out
+        }
+        let close = snap_matching_paren(data, kinds, starts, nx, b)
+        if close < b {
+            let toks: Vec<u64> = []
+            for u in nx + 1..close {
+                if !is_trivia(kinds[u]) { toks.push(u) }
+            }
+            if toks.len() == 0 {
+                let out = " default="
+                out.push(fam.clone())
+                return out
+            }
+            if toks.len() == 1 && kinds[toks[0]] == T_NUMBER {
+                let raw = ident_text(data, kinds, starts, ends,
+                                     toks[0])
+                let rb = std.bytes.of_str(raw)
+                let all_digit = rb.len() > 0
+                for k in 0..rb.len() {
+                    if !is_digit(rb[k]) { all_digit = false }
+                }
+                if all_digit {
+                    let i: u64 = 0
+                    while i + 1 < rb.len() && rb[i] == 48 { i += 1 }
+                    if rb[i] == 48 && i + 1 == rb.len() {
+                        let out = " default="
+                        out.push(fam.clone())
+                        return out
+                    }
+                    let out = " default="
+                    out.push(fam.clone())
+                    out.push("(")
+                    for k in i..rb.len() {
+                        let one: Vec<u8> = [rb[k]]
+                        out.push((try std.text.from_utf8(one)).ok()
+                                 ?? "")
+                    }
+                    out.push(")")
+                    return out
+                }
+            }
+        }
+        // fall through to the expression fingerprint
+    }
+    let end = v + 1
+    let nx = next_m(kinds, v + 1, b)
+    if nx < b && sym_is(data, kinds, starts, nx, 40) {
+        let close = snap_matching_paren(data, kinds, starts, nx, b)
+        end = if close < b { close + 1 } else { b }
+    }
+    let out = " default=expr:sha256:"
+    out.push(snap_sha256_hex(snap_norm_tokens(
+        data, kinds, starts, ends, v, end)))
+    out
+}
+
 // " default=..." for one column segment, or "" when the
-// segment declares no DEFAULT at depth 0 (absent differs
-// from DEFAULT NULL). Literal defaults are fingerprinted.
+// segment declares no DEFAULT at depth 0, or a DEFAULT
+// NULL the server reads as no default for this type
+// (text/blob/json/enum/set family). Absent still differs
+// from DEFAULT NULL on numeric/temporal columns. Literal
+// defaults are fingerprinted, never carried.
 fn snap_default_desc(data: [u8], kinds: Vec<u64>,
                      starts: Vec<u64>, ends: Vec<u64>,
-                     a: u64, b: u64) -> str {
+                     a: u64, b: u64, typ: str) -> str {
     let depth: i64 = 0
     let first = next_m(kinds, a, b)
     let t = a
@@ -2887,81 +3286,8 @@ fn snap_default_desc(data: [u8], kinds: Vec<u64>,
             && word_is(data, kinds, starts, ends, t, "DEFAULT") {
             let v = next_m(kinds, t + 1, b)
             if v >= b { return " default=unknown" }
-            if sym_is(data, kinds, starts, v, 40) {
-                let close = snap_matching_paren(
-                    data, kinds, starts, v, b)
-                let end = if close < b { close + 1 } else { b }
-                let out = " default=expr:sha256:"
-                out.push(snap_sha256_hex(snap_norm_tokens(
-                    data, kinds, starts, ends, v, end)))
-                return out
-            }
-            if sym_is(data, kinds, starts, v, 45)
-                || sym_is(data, kinds, starts, v, 43) {
-                let nx = next_m(kinds, v + 1, b)
-                if nx < b && kinds[nx] == T_NUMBER {
-                    let out = " default=number:"
-                    out.push(snap_canon_number(
-                        data[starts[v]] == 45,
-                        ident_text(data, kinds, starts, ends, nx)))
-                    return out
-                }
-                return " default=unknown"
-            }
-            if kinds[v] == T_NUMBER {
-                let out = " default=number:"
-                out.push(snap_canon_number(false,
-                    ident_text(data, kinds, starts, ends, v)))
-                return out
-            }
-            if kinds[v] == T_STRING || kinds[v] == T_PREFIXED {
-                let pfx = literal_prefix(data, starts[v], ends[v])
-                let kind = if pfx == "x" || pfx == "b" {
-                    "bytes"
-                } else { "string" }
-                let buf: Vec<u8> = []
-                let pb = std.bytes.of_str(pfx)
-                for i in 0..pb.len() { buf.push(pb[i]) }
-                buf.push(58)
-                let (okd, decoded) = decode_string_token(
-                    data, starts[v], ends[v])
-                if okd {
-                    snap_push_len_prefixed(mut buf, decoded)
-                } else {
-                    let raw: Vec<u8> = []
-                    for k in starts[v]..ends[v] {
-                        raw.push(data[k])
-                    }
-                    snap_push_len_prefixed(mut buf, raw)
-                }
-                let out = " default="
-                out.push(kind.clone())
-                out.push(":sha256:")
-                out.push(snap_sha256_hex(buf))
-                return out
-            }
-            if word_is(data, kinds, starts, ends, v, "NULL") {
-                return " default=null"
-            }
-            if word_is(data, kinds, starts, ends, v, "TRUE") {
-                return " default=bool:true"
-            }
-            if word_is(data, kinds, starts, ends, v, "FALSE") {
-                return " default=bool:false"
-            }
-            // CURRENT_TIMESTAMP[(n)] and friends: fingerprint
-            // the word plus its optional parenthesised part
-            let end = v + 1
-            let nx = next_m(kinds, v + 1, b)
-            if nx < b && sym_is(data, kinds, starts, nx, 40) {
-                let close = snap_matching_paren(
-                    data, kinds, starts, nx, b)
-                end = if close < b { close + 1 } else { b }
-            }
-            let out = " default=expr:sha256:"
-            out.push(snap_sha256_hex(snap_norm_tokens(
-                data, kinds, starts, ends, v, end)))
-            return out
+            return snap_default_value(data, kinds, starts, ends,
+                                      v, b, typ.clone())
         }
         t += 1
     }
@@ -3057,7 +3383,11 @@ fn snapshot_type_desc(ctx: Ctx, cidx: u64, data: [u8],
     }
     if ctx.cols[cidx].unsigned { desc.push(" unsigned") }
     if ctx.cols[cidx].not_null { desc.push(" notnull") }
-    if ctx.cols[cidx].coll != "" {
+    // collation is a text property: an inherited table
+    // collation recorded on an int/blob column would
+    // false-diff when only the table collation changes
+    if ctx.cols[cidx].coll != ""
+        && snap_is_text_typ(typ.clone()) {
         desc.push(" collate=")
         desc.push(ctx.cols[cidx].coll.clone())
     }
@@ -3068,7 +3398,7 @@ fn snapshot_type_desc(ctx: Ctx, cidx: u64, data: [u8],
     }
     if has_seg {
         desc.push(snap_default_desc(data, kinds, starts, ends,
-                                    seg_a, seg_b))
+                                    seg_a, seg_b, typ.clone()))
     }
     desc
 }
@@ -3389,13 +3719,263 @@ fn snap_index_descriptors(data: [u8], kinds: Vec<u64>,
     out
 }
 
+
+// FK meta for one segment (Delta v4): constraint name and
+// referential actions, normalised so spelling the default
+// (absent / RESTRICT / NO ACTION, absent MATCH) reads the
+// same. Returns hex(name_hex|on_delete|on_update|match).
+fn snap_fk_meta(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
+                ends: Vec<u64>, a: u64, b: u64) -> str {
+    let name = "-"
+    let on_delete = "no_action"
+    let on_update = "no_action"
+    let match_kind = "simple"
+    let t = a
+    while t < b {
+        if word_is(data, kinds, starts, ends, t, "CONSTRAINT") {
+            let nx = next_m(kinds, t + 1, b)
+            if nx < b && is_ident(kinds, nx)
+                && !word_is(data, kinds, starts, ends, nx,
+                            "FOREIGN")
+                && !word_is(data, kinds, starts, ends, nx,
+                            "PRIMARY")
+                && !word_is(data, kinds, starts, ends, nx,
+                            "UNIQUE")
+                && !word_is(data, kinds, starts, ends, nx,
+                            "CHECK") {
+                name = hex_of(std.bytes.of_str(ident_text(
+                    data, kinds, starts, ends, nx)))
+            }
+        } else if word_is(data, kinds, starts, ends, t, "ON") {
+            let nx = next_m(kinds, t + 1, b)
+            let is_del = nx < b && word_is(data, kinds, starts,
+                                           ends, nx, "DELETE")
+            let is_upd = nx < b && word_is(data, kinds, starts,
+                                           ends, nx, "UPDATE")
+            if is_del || is_upd {
+                let act = next_m(kinds, nx + 1, b)
+                let norm = ""
+                if act < b && word_is(data, kinds, starts, ends,
+                                      act, "CASCADE") {
+                    norm = "cascade"
+                } else if act < b && word_is(data, kinds, starts,
+                                             ends, act, "SET") {
+                    let nx2 = next_m(kinds, act + 1, b)
+                    if nx2 < b && word_is(data, kinds, starts,
+                                          ends, nx2, "NULL") {
+                        norm = "set_null"
+                    } else if nx2 < b && word_is(data, kinds,
+                                                 starts, ends,
+                                                 nx2, "DEFAULT") {
+                        norm = "set_default"
+                    }
+                } else if act < b
+                    && (word_is(data, kinds, starts, ends, act,
+                                "RESTRICT")
+                        || word_is(data, kinds, starts, ends, act,
+                                   "NO")) {
+                    norm = "no_action"
+                }
+                if norm != "" {
+                    if is_del { on_delete = norm.clone() }
+                    else { on_update = norm.clone() }
+                }
+            }
+        } else if word_is(data, kinds, starts, ends, t, "MATCH") {
+            let nx = next_m(kinds, t + 1, b)
+            if nx < b && word_is(data, kinds, starts, ends, nx,
+                                 "FULL") {
+                match_kind = "full"
+            } else if nx < b && word_is(data, kinds, starts,
+                                        ends, nx, "PARTIAL") {
+                match_kind = "partial"
+            } else if nx < b && word_is(data, kinds, starts,
+                                        ends, nx, "SIMPLE") {
+                match_kind = "simple"
+            }
+        }
+        t += 1
+    }
+    let meta = name.clone()
+    meta.push("|")
+    meta.push(on_delete.clone())
+    meta.push("|")
+    meta.push(on_update.clone())
+    meta.push("|")
+    meta.push(match_kind.clone())
+    hex_of(std.bytes.of_str(meta))
+}
+
+// Extras field (Delta v4): engine plus per-table unmodeled
+// presence. close is the CREATE TABLE body close paren;
+// table options run close+1..b. ENGINE / charset / collate
+// / AUTO_INCREMENT table options are modelled or inert;
+// COMMENT and PARTITION get their own tokens; anything
+// else is table_options presence.
+fn snap_extras(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
+               ends: Vec<u64>, seg_starts: Vec<u64>,
+               seg_ends: Vec<u64>, close: u64, b: u64) -> str {
+    let has_check = false
+    let has_generated = false
+    let has_col_comment = false
+    let has_on_update = false
+    for si in 0..seg_starts.len() {
+        let sa = seg_starts[si]
+        let sb = seg_ends[si]
+        let f = next_m(kinds, sa, sb)
+        let seg_col = ""
+        if f < sb && is_ident(kinds, f)
+            && !(kinds[f] == T_WORD && is_constraint_word(
+                data, kinds, starts, ends, f)) {
+            seg_col = ident_text(data, kinds, starts, ends, f)
+        }
+        let t = sa
+        while t < sb {
+            if (t != f || seg_col == "") && kinds[t] == T_WORD {
+                if word_is(data, kinds, starts, ends, t, "CHECK") {
+                    let open = next_m(kinds, t + 1, sb)
+                    let check_end = sb
+                    if open < sb
+                        && sym_is(data, kinds, starts, open, 40) {
+                        check_end = snap_matching_paren(
+                            data, kinds, starts, open, sb) + 1
+                        if check_end > sb { check_end = sb }
+                    }
+                    if !(seg_col != "" && is_json_valid_check(
+                            data, kinds, starts, ends, t,
+                            check_end, seg_col.clone())) {
+                        has_check = true
+                    }
+                } else if seg_col != ""
+                    && word_is(data, kinds, starts, ends, t,
+                               "GENERATED") {
+                    has_generated = true
+                } else if seg_col != ""
+                    && word_is(data, kinds, starts, ends, t,
+                               "COMMENT") {
+                    has_col_comment = true
+                } else if word_is(data, kinds, starts, ends, t,
+                                  "ON") {
+                    let nx = next_m(kinds, t + 1, sb)
+                    if nx < sb && word_is(data, kinds, starts,
+                                          ends, nx, "UPDATE") {
+                        // FK ON UPDATE <action> is modelled
+                        // in the FK meta; anything else is a
+                        // column ON UPDATE expression
+                        let act = next_m(kinds, nx + 1, sb)
+                        let fk_action = act < sb
+                            && (word_is(data, kinds, starts, ends,
+                                        act, "CASCADE")
+                                || word_is(data, kinds, starts,
+                                           ends, act, "RESTRICT")
+                                || word_is(data, kinds, starts,
+                                           ends, act, "NO")
+                                || word_is(data, kinds, starts,
+                                           ends, act, "SET"))
+                        if !fk_action { has_on_update = true }
+                    }
+                }
+            }
+            t += 1
+        }
+    }
+    let engine = "innodb"
+    let has_table_options = false
+    let has_table_comment = false
+    let has_partitioning = false
+    let t = next_m(kinds, close + 1, b)
+    while t < b {
+        if kinds[t] == T_WORD {
+            if word_is(data, kinds, starts, ends, t, "ENGINE") {
+                let nx = next_m(kinds, t + 1, b)
+                if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                    nx = next_m(kinds, nx + 1, b)
+                }
+                if nx < b {
+                    engine = lower_str(ident_text(
+                        data, kinds, starts, ends, nx))
+                    t = next_m(kinds, nx + 1, b)
+                    continue
+                }
+            } else if word_is(data, kinds, starts, ends, t,
+                              "DEFAULT") {
+                t = next_m(kinds, t + 1, b)
+                continue
+            } else if word_is(data, kinds, starts, ends, t,
+                              "CHARSET")
+                || word_is(data, kinds, starts, ends, t,
+                           "COLLATE")
+                || word_is(data, kinds, starts, ends, t,
+                           "AUTO_INCREMENT") {
+                let nx = next_m(kinds, t + 1, b)
+                if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                    nx = next_m(kinds, nx + 1, b)
+                }
+                t = if nx < b { next_m(kinds, nx + 1, b) } else { b }
+                continue
+            } else if word_is(data, kinds, starts, ends, t,
+                              "CHARACTER") {
+                let nx = next_m(kinds, t + 1, b)
+                if nx < b && word_is(data, kinds, starts, ends,
+                                     nx, "SET") {
+                    nx = next_m(kinds, nx + 1, b)
+                    if nx < b
+                        && sym_is(data, kinds, starts, nx, 61) {
+                        nx = next_m(kinds, nx + 1, b)
+                    }
+                    t = if nx < b { next_m(kinds, nx + 1, b) } else { b }
+                    continue
+                }
+                has_table_options = true
+            } else if word_is(data, kinds, starts, ends, t,
+                              "COMMENT") {
+                has_table_comment = true
+                let nx = next_m(kinds, t + 1, b)
+                if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                    nx = next_m(kinds, nx + 1, b)
+                }
+                t = if nx < b { next_m(kinds, nx + 1, b) } else { b }
+                continue
+            } else if word_is(data, kinds, starts, ends, t,
+                              "PARTITION") {
+                has_partitioning = true
+                break
+            } else {
+                has_table_options = true
+                // skip =value so its tokens are not re-read
+                let nx = next_m(kinds, t + 1, b)
+                if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                    let v = next_m(kinds, nx + 1, b)
+                    t = if v < b { next_m(kinds, v + 1, b) } else { b }
+                    continue
+                }
+            }
+        } else if !sym_is(data, kinds, starts, t, 61) {
+            has_table_options = true
+        }
+        t = next_m(kinds, t + 1, b)
+    }
+    let out = "engine="
+    out.push(engine.clone())
+    if has_check { out.push(",check_constraints") }
+    if has_generated { out.push(",generated_columns") }
+    if has_col_comment { out.push(",column_comments") }
+    if has_on_update { out.push(",on_update") }
+    if has_table_options { out.push(",table_options") }
+    if has_table_comment { out.push(",table_comment") }
+    if has_partitioning { out.push(",partitioning") }
+    out
+}
+
 fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
                         starts: Vec<u64>, ends: Vec<u64>,
                         seg_starts: Vec<u64>,
                         seg_ends: Vec<u64>, ctx: Ctx,
-                        tidx: u64, fk_start: u64) -> str {
+                        tidx: u64, fk_start: u64,
+                        close: u64, stmt_b: u64) -> str {
     let line = "!schema\t"
-    line.push(hex_of(std.bytes.of_str(ctx.tables[tidx].db.clone())))
+    line.push(hex_of(std.bytes.of_str(
+        map_db_out(ctx, ctx.tables[tidx].db.clone()))))
     line.push("\t")
     line.push(hex_of(std.bytes.of_str(
         ctx.tables[tidx].name.clone())))
@@ -3468,6 +4048,12 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
                 if !first { line.push(";") }
                 cur_grp = ctx.fk_grp[i]
                 first = false
+                let seg = ctx.fk_grp[i]
+                if seg < seg_starts.len() {
+                    line.push(snap_fk_meta(data, kinds, starts,
+                        ends, seg_starts[seg], seg_ends[seg]))
+                    line.push("#")
+                }
             } else {
                 line.push(",")
             }
@@ -3475,7 +4061,7 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
                 ctx.fk_child_col[i].clone())))
             line.push(">")
             line.push(hex_of(std.bytes.of_str(
-                ctx.fk_ref_db[i].clone())))
+                map_db_out(ctx, ctx.fk_ref_db[i].clone()))))
             line.push(".")
             line.push(hex_of(std.bytes.of_str(
                 ctx.fk_ref_tbl[i].clone())))
@@ -3496,6 +4082,9 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
             line.push(hex_of(std.bytes.of_str(idxs[i].clone())))
         }
     }
+    line.push("\t")
+    line.push(snap_extras(data, kinds, starts, ends, seg_starts,
+                          seg_ends, close, stmt_b))
     line
 }
 
@@ -4106,7 +4695,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if ctx.snapshot {
         ctx.snap_lines.push(snapshot_schema_line(
             data, kinds, starts, ends, seg_starts, seg_ends,
-            ctx, tidx, fk_start))
+            ctx, tidx, fk_start, close, b))
     }
     (true, 0, "")
 }
@@ -4203,6 +4792,39 @@ fn needle_searchable(bytes: [u8]) -> bool {
         && text != "default"
 }
 
+fn is_binary_type(typ: str) -> bool {
+    typ == "binary" || typ == "varbinary" || typ == "blob"
+        || typ == "tinyblob" || typ == "mediumblob"
+        || typ == "longblob"
+}
+
+// Extra leak needles for a nulled original (v12), beside the
+// original itself: a binary column nulled from an unsigned
+// 0x../0b.. literal carries its value as decoded bytes, so a
+// kept copy of those bytes (not just the hex text) is a leak;
+// and a nulled value with trailing spaces is also searched
+// trimmed, as pad-space comparison treats the trimmed copy
+// as the same value (the masked path already needles the
+// trimmed norm). orig is the decoded string bytes, or the
+// raw number text when is_number.
+fn null_extra_needles(typ: str, orig: [u8], is_number: bool)
+        -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if is_number && is_binary_type(typ) && orig.len() > 2
+        && orig[0] == 48
+        && (orig[1] == 120 || orig[1] == 88
+            || orig[1] == 98 || orig[1] == 66) {
+        out.push(decode_hex_number(orig))
+    }
+    let tlen = orig.len()
+    while tlen > 0 && orig[tlen - 1] == 32 { tlen -= 1 }
+    if tlen > 0 && tlen < orig.len() {
+        let trimmed: Vec<u8> = []
+        for k in 0..tlen { trimmed.push(orig[k]) }
+        out.push(trimmed)
+    }
+    out
+}
 
 // Canonical escaped forms of a whole original (v9, Duet seq
 // 830 point 1): the raw decoded bytes are NOT a substring of
@@ -4215,10 +4837,13 @@ fn needle_searchable(bytes: [u8]) -> bool {
 // backslash (tab/bs/ff escaped too), 3 doubled quotes with
 // literal controls, 4 doubled quotes with escaped controls,
 // 5 backslash quotes with literal controls, 6 JSON, 7 JSON
-// ensure-ascii (\uXXXX), 8 JSON with \/ , 11 backtick
-// doubled, 12 backslash without escaping ", 13 doubled
-// quotes with a single backslash, 20-23 SQL-escaped JSON
-// (a kept JSON value inside a SQL literal). A copy escaped
+// ensure-ascii (\uXXXX), 8 JSON with \/ (staged whenever the
+// original contains a slash, v12: a JSON writer may escape
+// every slash even when nothing else needs escaping), 11
+// backtick doubled, 12 backslash without escaping ", 13
+// doubled quotes with a single backslash, 20-25 SQL-escaped
+// JSON (a kept JSON value inside a SQL literal; 24/25 are
+// the \/ inner form). A copy escaped
 // in a mixed/non-canonical way (one quote \', the next '')
 // is a stated limit in the README. Forms are generated one
 // at a time and deduped by hash, so a value with no special
@@ -4253,7 +4878,12 @@ fn needle_form_modes(bytes: [u8]) -> Vec<u64> {
     if nonascii {
         modes.push(7); modes.push(21); modes.push(23)
     }
-    if slash && (dq || bs || ctl) { modes.push(8) }
+    if slash {
+        // always the slash form (v12), plus its SQL-escaped
+        // JSON spellings; dedup by hash drops repeats when
+        // the modes above already staged them
+        modes.push(8); modes.push(24); modes.push(25)
+    }
     if bt { modes.push(11) }
     modes
 }
@@ -4276,9 +4906,12 @@ fn push_uescape(mut out: Vec<u8>, cp: u64) {
 fn needle_escape_form(bytes: [u8], mode: u64) -> Vec<u8> {
     if mode >= 20 {
         let inner = needle_escape_form(bytes,
-            if mode == 21 || mode == 23 { 7 } else { 6 })
+            if mode == 21 || mode == 23 { 7 }
+            else if mode == 24 || mode == 25 { 8 }
+            else { 6 })
         return needle_escape_form(inner,
-            if mode == 20 || mode == 21 { 1 } else { 12 })
+            if mode == 20 || mode == 21 || mode == 24 { 1 }
+            else { 12 })
     }
     let out: Vec<u8> = []
     let i: u64 = 0
@@ -5154,7 +5787,8 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         } else {
             return (false, starts[vt], "non-literal value (closed)")
         }
-        ctx.values_out.push(hex_of(std.bytes.of_str(db)))
+        ctx.values_out.push(hex_of(std.bytes.of_str(
+            map_db_out(ctx, db.clone()))))
         ctx.values_out.push("\t")
         ctx.values_out.push(hex_of(std.bytes.of_str(tname)))
         ctx.values_out.push("\t")
@@ -5275,6 +5909,21 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             ctx.needle_pis.push(pi)
         } else {
             ctx.pols[pi].too_short += 1
+        }
+        if ctx.pols[pi].action == 3 {
+            // binary 0x decoded bytes + trailing-space
+            // trimmed variant (v12)
+            let is_num = kinds[vt] == T_NUMBER
+                || sym_is(data, kinds, starts, vt, 43)
+                || sym_is(data, kinds, starts, vt, 45)
+            let extras = null_extra_needles(
+                ctx.cols[cidx].typ.clone(), orig, is_num)
+            for ei in 0..extras.len() {
+                if needle_searchable(extras[ei]) {
+                    ctx.needles.push(extras[ei].clone())
+                    ctx.needle_pis.push(pi)
+                }
+            }
         }
         return (true, 0, "")
     }
@@ -5607,7 +6256,8 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         -> (bool, u64, str) {
     let first = next_m(kinds, a, b)
     while first < b && kinds[first] == T_COND
-        && is_sandbox_cond(data, starts[first], ends[first]) {
+        && is_allowed_maria_cond(data, starts[first],
+                                 ends[first]) {
         first = next_m(kinds, first + 1, b)
     }
     if first >= b { return (true, 0, "") }
@@ -5631,7 +6281,7 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let has_cond = false
     for t in a..b {
         if kinds[t] == T_COND
-            && !is_sandbox_cond(data, starts[t], ends[t]) {
+            && !is_allowed_maria_cond(data, starts[t], ends[t]) {
             has_cond = true
         }
     }
@@ -5827,7 +6477,8 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 ctx.tables[tidx].alive = false
                 if ctx.snapshot {
                     let dl = "!drop\t"
-                    dl.push(hex_of(std.bytes.of_str(db.clone())))
+                    dl.push(hex_of(std.bytes.of_str(
+                        map_db_out(ctx, db.clone()))))
                     dl.push("\t")
                     dl.push(hex_of(std.bytes.of_str(
                         tname.clone())))
@@ -6029,23 +6680,33 @@ fn ac_child(node_first: Vec<i64>, e_byte: Vec<u8>, e_to: Vec<u64>,
 struct Ac {
     fail_link: Vec<u64>, terminal: Vec<bool>, node_first: Vec<i64>,
     e_byte: Vec<u8>, e_to: Vec<u64>, e_next: Vec<i64>, state: u64,
-    term_len: Vec<u64>, term_pi: Vec<u64>, term_multi: Vec<bool>
-    // term_multi: the same needle bytes are originals of more
-    // than one source column (v11) -- a scoped leak-ok for one
-    // source must not suppress it, attribution is ambiguous
+    term_len: Vec<u64>, term_pi: Vec<u64>, term_multi: Vec<bool>,
+    out_link: Vec<i64>
+    // term_len/term_pi/term_multi are the node's OWN terminal
+    // (a needle ending exactly here); term_multi: the same
+    // needle bytes are originals of more than one source
+    // column -- a scoped leak-ok for one source must not
+    // suppress it, attribution is ambiguous. out_link is the
+    // nearest failure ancestor with its own terminal, so a
+    // scan enumerates EVERY needle ending at one position,
+    // longest first: a shorter differing-source suffix needle
+    // must not hide behind a longer scoped-allowed needle
+    // ending at the same byte (v12).
 }
 
 // Needles carry their source policy index so a leak refusal
-// names the column and match count, never the value (Duet
-// seq 803). Callers scan one length class at a time for short
-// needles (4..7), so the longest match at a position is the
-// only candidate length and boundary checks are unambiguous.
+// names the column and match count, never the value. Callers
+// scan one length class at a time for short needles (4..7);
+// long needles (>=8) scan together, so several needles can
+// end at one position (one a suffix of another) and every
+// terminal in the out_link chain is evaluated (v12).
 fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
     let fail_link: Vec<u64> = [0]
     let terminal: Vec<bool> = [false]
     let term_len: Vec<u64> = [0]
     let term_pi: Vec<u64> = [0]
     let term_multi: Vec<bool> = [false]
+    let out_link: Vec<i64> = [-1]
     let node_first: Vec<i64> = [-1]
     let e_byte: Vec<u8> = []
     let e_to: Vec<u64> = []
@@ -6065,6 +6726,7 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
                 term_len.push(0)
                 term_pi.push(0)
                 term_multi.push(false)
+                out_link.push(-1)
                 node_first.push(-1)
                 e_next.push(node_first[node])
                 node_first[node] = e_byte.len().to_i64()
@@ -6091,7 +6753,7 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
                     node_first: node_first, e_byte: e_byte,
                     e_to: e_to, e_next: e_next, state: 0,
                     term_len: term_len, term_pi: term_pi,
-                    term_multi: term_multi }
+                    term_multi: term_multi, out_link: out_link }
     }
     // failure links, breadth-first
     let queue: Vec<u64> = []
@@ -6123,16 +6785,16 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
                 f = fail_link[f]
             }
             fail_link[child] = target
-            if terminal[target] { terminal[child] = true }
-            if term_len[target] > term_len[child] {
-                term_len[child] = term_len[target]
-                term_pi[child] = term_pi[target]
-                term_multi[child] = term_multi[target]
-            } else if term_len[target] == term_len[child]
-                && term_len[child] > 0
-                && (term_multi[target]
-                    || term_pi[target] != term_pi[child]) {
-                term_multi[child] = true
+            // mark the differing-source suffix terminal chain
+            // (v12): own terminal stays on this node, out_link
+            // points at the nearest terminal failure ancestor
+            // instead of the longest terminal overwriting (and
+            // hiding) every shorter suffix needle
+            out_link[child] = if term_len[target] > 0 {
+                target.to_i64()
+            } else { out_link[target] }
+            if term_len[child] > 0 || out_link[child] >= 0 {
+                terminal[child] = true
             }
             queue.push(child)
             ei = e_next[ei.to_u64()]
@@ -6141,17 +6803,20 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
     Ac { fail_link: fail_link, terminal: terminal,
          node_first: node_first, e_byte: e_byte, e_to: e_to,
          e_next: e_next, state: 0, term_len: term_len,
-         term_pi: term_pi, term_multi: term_multi }
+         term_pi: term_pi, term_multi: term_multi,
+         out_link: out_link }
 }
 
 // Scan one chunk; state carries across chunks so needles split
 // over chunk boundaries are found. Returns (found, match_end,
-// match_len, source_pi, multi_source) for the first match
-// (hay[0] is at absolute position base) and leaves state
-// ready to resume.
+// node) for the first position where any needle ends (hay[0]
+// is at absolute position base) and leaves state ready to
+// resume. The caller enumerates every needle ending there:
+// the node's own terminal (term_len[node] > 0) then each
+// out_link ancestor, longest first (v12 suffix terminals).
 fn ac_scan_match(mut ac: Ac, hay: [u8], base: u64)
-        -> (bool, u64, u64, u64, bool) {
-    if ac.fail_link.len() <= 1 { return (false, 0, 0, 0, false) }
+        -> (bool, u64, u64) {
+    if ac.fail_link.len() <= 1 { return (false, 0, 0) }
     let node = ac.state
     for i in 0..hay.len() {
         let b = lower_byte(hay[i])
@@ -6167,17 +6832,15 @@ fn ac_scan_match(mut ac: Ac, hay: [u8], base: u64)
         }
         if ac.terminal[node] {
             ac.state = node
-            return (true, base + i + 1, ac.term_len[node],
-                    ac.term_pi[node], ac.term_multi[node])
+            return (true, base + i + 1, node)
         }
     }
     ac.state = node
-    (false, 0, 0, 0, false)
+    (false, 0, 0)
 }
 
 fn ac_scan(mut ac: Ac, hay: [u8]) -> bool {
-    let (found, _end, _len, _pi, _multi) = ac_scan_match(
-        mut ac, hay, 0)
+    let (found, _end, _node) = ac_scan_match(mut ac, hay, 0)
     found
 }
 
@@ -6200,7 +6863,17 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 fn boundary_ok_mem(hay: [u8], start: u64, end: u64) -> bool {
-    if start > 0 && is_word_byte(hay[start - 1]) { return false }
+    if start > 0 && is_word_byte(hay[start - 1]) {
+        // ...but a JSON/SQL escape for whitespace directly
+        // before the match is a boundary, not a word byte:
+        // "a\nRose" / "a\tRose" in a kept JSON value (the
+        // dump form doubles the backslash, which still ends
+        // in the same two bytes) is the short original
+        // standing after whitespace (v12)
+        let esc_ws = start >= 2 && hay[start - 2] == 92
+            && (hay[start - 1] == 110 || hay[start - 1] == 116)
+        if !esc_ws { return false }
+    }
     if end < hay.len() && is_word_byte(hay[end]) { return false }
     true
 }
@@ -6266,40 +6939,64 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         let leaks: u64 = 0
         let first_pi: u64 = 0
         while off < out.len() && leaks < 100000 {
-            let (found, mend, mlen, mpi, mmulti) = ac_scan_match(
+            let (found, mend, mnode) = ac_scan_match(
                 mut ac, out[off..out.len()], off)
             if !found { break }
             off = mend
-            let mstart = mend - mlen
-            let in_span = false
-            let span_tag: u64 = 0
-            for si in 0..span_starts.len() {
-                if mstart >= span_starts[si]
-                    && mend <= span_ends[si] {
-                    in_span = true
-                    span_tag = if si < span_tags.len() {
-                        span_tags[si]
-                    } else { 0 }
-                    break
+            // enumerate every needle ending at mend, longest
+            // first (v12): a shorter differing-source suffix
+            // needle is evaluated on its own source, so a
+            // scoped allowance for the longer needle cannot
+            // hide it; one leak is counted per end position,
+            // attributed to the longest unsuppressed needle
+            let tnode = mnode.to_i64()
+            let pos_leak = false
+            let pos_pi: u64 = 0
+            while tnode >= 0 {
+                let tn = tnode.to_u64()
+                tnode = ac.out_link[tn]
+                if ac.term_len[tn] == 0 { continue }
+                let mlen = ac.term_len[tn]
+                let mpi = ac.term_pi[tn]
+                let mmulti = ac.term_multi[tn]
+                let mstart = mend - mlen
+                let in_span = false
+                let span_tag: u64 = 0
+                for si in 0..span_starts.len() {
+                    if mstart >= span_starts[si]
+                        && mend <= span_ends[si] {
+                        in_span = true
+                        span_tag = if si < span_tags.len() {
+                            span_tags[si]
+                        } else { 0 }
+                        break
+                    }
+                    if span_starts[si] > mend { break }
                 }
-                if span_starts[si] > mend { break }
+                // span tag 0 = replacement / bare leak-ok
+                // (raw: suppress all) or plain kept value
+                // (decoded: counts); tag kept_pi+1 = scoped
+                // leak-ok kept value, suppressing only its
+                // named sources and never a multi-source
+                // original (v11)
+                let scoped_ok = in_span && span_tag > 0
+                    && !mmulti
+                    && leak_ok_allows(pols, span_tag - 1, mpi)
+                if decoded && !in_span { continue }
+                if decoded && scoped_ok { continue }
+                if !decoded && in_span
+                    && (span_tag == 0 || scoped_ok) { continue }
+                if mlen < 8
+                    && !boundary_ok_mem(out, mstart, mend) {
+                    continue
+                }
+                if !pos_leak { pos_pi = mpi }
+                pos_leak = true
             }
-            // span tag 0 = replacement / bare leak-ok (raw:
-            // suppress all) or plain kept value (decoded:
-            // counts); tag kept_pi+1 = scoped leak-ok kept
-            // value, suppressing only its named sources and
-            // never a multi-source original (v11)
-            let scoped_ok = in_span && span_tag > 0 && !mmulti
-                && leak_ok_allows(pols, span_tag - 1, mpi)
-            if decoded && !in_span { continue }
-            if decoded && scoped_ok { continue }
-            if !decoded && in_span
-                && (span_tag == 0 || scoped_ok) { continue }
-            if mlen < 8 && !boundary_ok_mem(out, mstart, mend) {
-                continue
+            if pos_leak {
+                if leaks == 0 { first_pi = pos_pi }
+                leaks += 1
             }
-            if leaks == 0 { first_pi = mpi }
-            leaks += 1
         }
         if leaks > 0 {
             let msg = if decoded {
@@ -6489,7 +7186,8 @@ fn policy_summary(ctx: Ctx) -> str {
 // out_text is the --values TSV or the --mask policy summary.
 // On any refusal out_bytes is empty and the CLI writes nothing.
 fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
-           move pols: Vec<Pol>, key: str, init_db: str)
+           move pols: Vec<Pol>, key: str, init_db: str,
+           move db_map_old: Vec<str>, move db_map_new: Vec<str>)
         -> (bool, u64, str, Vec<u64>, Vec<u8>, str) {
     let kinds: Vec<u64> = []
     let starts: Vec<u64> = []
@@ -6528,7 +7226,8 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         needles: [], needle_pis: [], kept_decoded: [],
         kept_decoded_tags: [],
         key: key.clone(),
-        snapshot: false, snap_lines: [], fk_grp: []
+        snapshot: false, snap_lines: [], fk_grp: [],
+        db_map_old: db_map_old, db_map_new: db_map_new
     }
     let (oka, posa, erra) = analyze(data, kinds, starts, ends, mut ctx)
     if !oka { return (false, posa, erra, stats, [], "") }
@@ -6620,7 +7319,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
 fn roundtrip(data: [u8]) -> (bool, u64, str, Vec<u64>, Vec<u8>) {
     let no_pols: Vec<Pol> = []
     let (ok, pos, err, stats, out, _text) = process(
-        data, 0, 0, 0, move no_pols, "", "")
+        data, 0, 0, 0, move no_pols, "", "", [], [])
     (ok, pos, err, stats, out)
 }
 
@@ -7975,11 +8674,18 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
         if domain_id == 65535 {
             // marker/null/fixed record: norm carries the orig
             // bytes so partitioning and this dedup both key on
-            // the value; stage each distinct original once
+            // the value; stage each distinct original once,
+            // per source column only when a scoped leak-ok=
+            // is present (v12: without one, the same value
+            // from several sources needs one needle to refuse;
+            // with one, every source must be visible so an
+            // allowance for one cannot hide another)
             if flags % 4 >= 2 {
+                let src_key = if pipe.has_scoped { rec_pi }
+                              else { 0 }
                 pipe.key_buf.clear()
-                pipe.key_buf.push_byte((rec_pi % 256).to_u8())
-                pipe.key_buf.push_byte((rec_pi / 256).to_u8())
+                pipe.key_buf.push_byte((src_key % 256).to_u8())
+                pipe.key_buf.push_byte((src_key / 256).to_u8())
                 pipe.key_buf.push_bytes(
                     norm_key_of(sr.buf.view_of()[os..oe]))
                 let found_m = try {
@@ -8032,15 +8738,20 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
                 // trimmed, and the search is case-insensitive.
                 // _bin/json/exact norms are the original bytes.
             }
-            // needle once per (distinct norm, source column):
-            // columns sharing a link domain share the distinct
-            // count above, but a scoped leak-ok for one of
-            // them must not suppress the other's original
+            // needle once per distinct norm, and per source
+            // column only when a scoped leak-ok= is present
+            // (v12): columns sharing a link domain share the
+            // distinct count above, but a scoped leak-ok for
+            // one of them must not suppress the other's
+            // original; without a scoped allowance one needle
+            // per value refuses, so staging dedups by value
             if flags % 4 >= 2
                 && needle_searchable(sr.buf.view_of()[ns..ne]) {
+                let src_key = if pipe.has_scoped { rec_pi }
+                              else { 0 }
                 pipe.key_buf.clear()
-                pipe.key_buf.push_byte((rec_pi % 256).to_u8())
-                pipe.key_buf.push_byte((rec_pi / 256).to_u8())
+                pipe.key_buf.push_byte((src_key % 256).to_u8())
+                pipe.key_buf.push_byte((src_key / 256).to_u8())
                 pipe.key_buf.push_bytes(
                     norm_key_of(sr.buf.view_of()[ns..ne]))
                 let found_n = try {
@@ -8319,7 +9030,21 @@ fn boundary_ok_file(fd: std.os.Fd, start: u64, end: u64,
                                           mut buf)? }
                 catch { std.sys.IoError { .. } => 0 }
         if n == 1 && is_word_byte(buf.view_of()[0]) {
-            return false
+            // a JSON/SQL whitespace escape (\n, \t) directly
+            // before the match is a boundary (v12, as in
+            // boundary_ok_mem)
+            let esc_ws = false
+            if start >= 2
+                && (buf.view_of()[0] == 110
+                    || buf.view_of()[0] == 116) {
+                buf.clear()
+                let n2 = try {
+                    std.sys.Fs.read_at(fd, start - 2, 1,
+                                       mut buf)?
+                } catch { std.sys.IoError { .. } => 0 }
+                esc_ws = n2 == 1 && buf.view_of()[0] == 92
+            }
+            if !esc_ws { return false }
         }
         buf.clear()
     }
@@ -8401,13 +9126,11 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
             file_pos += n
             let off: u64 = 0
             while off < n && leaks < 100000 {
-                let (found, match_end, match_len, match_pi,
-                     match_multi) =
+                let (found, match_end, match_node) =
                     ac_scan_match(mut ac, buf.view_of()[off..n],
                                   chunk_base + off)
                 if !found { break }
                 off = match_end - chunk_base
-                let match_start = match_end - match_len
                 while !span_eof
                     && (!has_cur || cur_end < match_end) {
                     while span_buf.len() - span_off < 24
@@ -8440,29 +9163,57 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                     span_off += 24
                     has_cur = true
                 }
-                let in_span = has_cur && match_start >= cur_start
-                    && match_end <= cur_end
-                let scoped_ok = in_span && cur_tag > 0
-                    && !match_multi
-                    && pipe_leak_ok_allows(pipe, cur_tag - 1,
-                                           match_pi)
-                if pipe.scan_decoded && !in_span {
-                    // crossing the separator between two kept
-                    // values: not inside either, not a leak
-                    continue
+                // enumerate every needle ending at match_end,
+                // longest first (v12 suffix terminals): each
+                // is judged on its own source, so a scoped
+                // allowance for the longer needle cannot hide
+                // a shorter differing-source suffix; one leak
+                // counted per end position
+                let tnode = match_node.to_i64()
+                let pos_leak = false
+                let pos_pi: u64 = 0
+                let pos_skip = false
+                while tnode >= 0 {
+                    let tn = tnode.to_u64()
+                    tnode = ac.out_link[tn]
+                    if ac.term_len[tn] == 0 { continue }
+                    let match_len = ac.term_len[tn]
+                    let match_pi = ac.term_pi[tn]
+                    let match_start = match_end - match_len
+                    let in_span = has_cur
+                        && match_start >= cur_start
+                        && match_end <= cur_end
+                    let scoped_ok = in_span && cur_tag > 0
+                        && !ac.term_multi[tn]
+                        && pipe_leak_ok_allows(
+                            pipe, cur_tag - 1, match_pi)
+                    if pipe.scan_decoded && !in_span {
+                        // crossing the separator between two
+                        // kept values: not a leak
+                        continue
+                    }
+                    if pipe.scan_decoded && scoped_ok {
+                        continue
+                    }
+                    if !pipe.scan_decoded && in_span
+                        && (cur_tag == 0 || scoped_ok) {
+                        pos_skip = true
+                        continue
+                    }
+                    if match_len < 8 && !boundary_ok_file(
+                            fd, match_start, match_end,
+                            file_len) {
+                        continue
+                    }
+                    if !pos_leak { pos_pi = match_pi }
+                    pos_leak = true
                 }
-                if pipe.scan_decoded && scoped_ok { continue }
-                if !pipe.scan_decoded && in_span
-                    && (cur_tag == 0 || scoped_ok) {
+                if pos_leak {
+                    if leaks == 0 { first_pi = pos_pi }
+                    leaks += 1
+                } else if pos_skip {
                     pipe.leak_span_skips += 1
-                    continue
                 }
-                if match_len < 8 && !boundary_ok_file(
-                        fd, match_start, match_end, file_len) {
-                    continue
-                }
-                if leaks == 0 { first_pi = match_pi }
-                leaks += 1
             }
             buf.clear()
         }
@@ -9035,20 +9786,27 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
 }
 
 
-// Long-needle leak search (v9, Duet seq 830 point 5): Bloom
-// over 8-byte prefixes finds candidate positions in one
-// output pass, but exact verification is a length+hash join:
-// needles partition by hash64_lower(whole needle), each
-// candidate emits one (hash, len, pos) record per distinct
-// needle length (hash computed incrementally over the
-// candidate segment), routed to the same partition, where a
-// hash-map lookup plus exact byte compare decides. Shared
-// prefixes therefore cost O(candidates x distinct lengths),
-// not O(candidates x needles-with-that-prefix), and no
-// partition holds every shared-prefix needle in memory
-// (2.3M Townvill values refused / 184 MiB in v8). Needles
-// over 4096 bytes verify by exact prefix + SHA-256 of the
-// lower-cased segment, as in v8.
+// Long-needle leak search: Bloom over 8-byte prefixes finds
+// candidate positions in one output pass, but exact
+// verification is a length+hash join: needles partition by
+// hash64_lower(whole needle), each candidate emits a
+// (hash, len, pos) record per distinct needle length (hash
+// computed incrementally over the candidate segment), routed
+// to the same partition, where a hash-map lookup plus exact
+// byte compare decides. Shared prefixes therefore cost
+// O(candidates x distinct lengths), not O(candidates x
+// needles-with-that-prefix), and no partition holds every
+// shared-prefix needle in memory. v12 adds a second Bloom
+// filter over (length, whole-needle hash), checked before a
+// candidate record is written: a kept column full of prefix
+// hits (every note starting like a masked address) otherwise
+// spills one 24-byte record per hit per distinct length --
+// quadratic disk/time in hits x lengths -- although almost
+// no hit is a whole needle. The second filter has no false
+// negatives (every needle length+hash is inserted), so exact
+// verification still decides every surviving candidate.
+// Needles over 4096 bytes verify by exact prefix + SHA-256
+// of the lower-cased segment.
 @overflow(wrap)
 fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                      out_path: str) -> bool
@@ -9056,6 +9814,7 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
     let (_oksz, needle_size) = file_size(needle_path.clone())
     if needle_size == 0 { return true }
     let bloom = bloom_new(bloom_bytes_for(needle_size))
+    let bloom2 = bloom_new(bloom_bytes_for(needle_size))
     let lengths: Vec<u64> = []
     let huge: Vec<NeedleRec> = []
     let .Some(fd) = open_read(needle_path.clone()) else {
@@ -9080,6 +9839,11 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                 hash: lower_hash_of(sr.buf.view_of()[os..oe]),
                 olen: olen, pi: rec_pi })
         } else {
+            // second filter: (length, whole-needle hash)
+            bloom_insert(mut bloom2,
+                splitmix64(hash64_lower(
+                               sr.buf.view_of()[os..oe])
+                           ^ (olen * 11400714819323198485)))
             let known = false
             for li in 0..lengths.len() {
                 if lengths[li] == olen { known = true; break }
@@ -9187,8 +9951,11 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                 }
             }
             if lengths.len() == 0 { continue }
-            // candidate segment, hashed incrementally; one
-            // record per distinct needle length present
+            // candidate segment, hashed incrementally; a
+            // record per distinct needle length present only
+            // when the second (length+hash) Bloom filter
+            // passes, checked before the record is written
+            // (v12: prefix hits alone spill nothing)
             let seg = std.bytes.Bytes.new()
             let want = if out_len - pos_c > max_len { max_len }
                        else { out_len - pos_c }
@@ -9206,11 +9973,16 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                 }
                 if li < lengths.len() && lengths[li] == t + 1 {
                     let hh = splitmix64(h)
-                    let rec: Vec<u8> = []
-                    push_u64le(mut rec, hh)
-                    push_u64le(mut rec, t + 1)
-                    push_u64le(mut rec, pos_c)
-                    spill_write(mut cand_writers[hh % q], rec)
+                    if bloom_query(bloom2,
+                            splitmix64(hh
+                                ^ ((t + 1)
+                                   * 11400714819323198485))) {
+                        let rec: Vec<u8> = []
+                        push_u64le(mut rec, hh)
+                        push_u64le(mut rec, t + 1)
+                        push_u64le(mut rec, pos_c)
+                        spill_write(mut cand_writers[hh % q], rec)
+                    }
                 }
             }
         }
@@ -9238,6 +10010,8 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
     }
     bloom.bits = std.bytes.Bytes.new()
     bloom.nbits = 0
+    bloom2.bits = std.bytes.Bytes.new()
+    bloom2.nbits = 0
     debug_rss(pipe, "bloom_long_scan")
     // exact join per partition: map (hash, len) -> needle
     // group, candidate records stream past it
@@ -9506,7 +10280,7 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
                           ctx.tables[tidx].name.clone(),
                           ctx.cols[cidx].name.clone())
     let values_prefix = hex_of(std.bytes.of_str(
-        ctx.tables[tidx].db.clone()))
+        map_db_out(ctx, ctx.tables[tidx].db.clone())))
     values_prefix.push("\t")
     values_prefix.push(hex_of(std.bytes.of_str(
         ctx.tables[tidx].name.clone())))
@@ -9816,6 +10590,25 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
             }
         } else {
             ctx.pols[pi].too_short += 1
+        }
+        if plan.action == 3 {
+            // binary 0x decoded bytes + trailing-space
+            // trimmed variant (v12), same source column
+            let extras = null_extra_needles(
+                typ.clone(), orig, vkind == 1)
+            for ei in 0..extras.len() {
+                if needle_searchable(extras[ei]) {
+                    let part = hash64_id(65535, extras[ei])
+                        % SPILL_PARTS
+                    spill_record(mut pipe.spill[part], 65535, 6,
+                                 extras[ei], extras[ei], [],
+                                 pi)
+                    if pipe.spill[part].failed {
+                        return pipe_fail(mut pipe, vpos,
+                            "cannot write spill file (closed)")
+                    }
+                }
+            }
         }
         ctx.pols[pi].replaced += 1
         if collect_repl {
@@ -10802,7 +11595,7 @@ fn stream_insert(mut pipe: Pipe, mut ctx: Ctx, fd_in: std.os.Fd,
     }
     if reader_kind(r, 0) == T_COND {
         return pipe_fail(mut pipe, reader_abs_start(r, 0),
-            "conditional fragment in INSERT (closed; /*M! executable comments other than the sandbox line refuse)")
+            "conditional fragment in INSERT (closed; /*M! executable comments other than the sandbox/NOTE_VERBOSITY lines refuse)")
     }
     pipe_fail(mut pipe, reader_abs_start(r, 0),
               "trailing tokens after INSERT (closed)")
@@ -10966,7 +11759,9 @@ fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } {
 fn run_stream(mode: u64, in_path: str, out_path: str,
               move pols: Vec<Pol>, key: str,
               disk_budget_arg: u64, init_db: str,
-              debug_rss_flag: bool, snapshot: bool) -> u8
+              debug_rss_flag: bool, snapshot: bool,
+              move db_map_old: Vec<str>,
+              move db_map_new: Vec<str>) -> u8
         needs { std.sys.Stdio, std.sys.Fs } {
     let .Some(fd_in) = open_read(in_path.clone()) else {
         let msg = "error: cannot read "
@@ -10980,18 +11775,69 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     let disk_estimate = if mode == 3 {
         // 6x + 8 MiB, plus a short-row allowance tapering to a
         // 192 MiB cap: distinct short values spill ~10.5x input
-        // at 200k tiny rows (v6 measured, Dots 788 crafted
-        // exceed at the extreme single-column shape, which
-        // refuses closed naming --disk-budget), email-like
-        // rows peak ~5.3x (v4), so a 10 GiB dump estimates
-        // ~60 GiB, not 80 (Duet 778)
-        6 * in_size + 8388608
+        // at 200k tiny rows (crafted exceed at the extreme
+        // single-column shape still refuses closed naming
+        // --disk-budget), email-like rows peak ~5.3x, so a
+        // 10 GiB dump estimates ~60 GiB, not 80. v12 counts
+        // what the old estimate missed and a clean large-ish
+        // dump paid for: decoded kept values spilled for the
+        // second search, the second (raw-only) originals
+        // needle set beside the raw+escaped set, and the
+        // 24-byte span record per replaced / leak-ok /
+        // decoded-kept value -- together up to ~3x input on
+        // short-value rows, tapering to a 192 MiB cap, and
+        // only when the policy has both keep and non-keep
+        // columns (no kept values, no decoded/second set).
+        // Per-source needle duplication (the same original
+        // staged once per source column so a scoped allowance
+        // cannot hide another source) is counted only when a
+        // scoped leak-ok= is present, up to ~2x input
+        // tapering to 128 MiB; without one, needle staging
+        // dedups by value within a partition (v12).
+        let has_keep = false
+        let has_nonkeep = false
+        let has_scoped = false
+        for pi in 0..pols.len() {
+            if pols[pi].action == 0 { has_keep = true }
+            else { has_nonkeep = true }
+            if pols[pi].leak_ok_srcs.len() > 0 {
+                has_scoped = true
+            }
+        }
+        let est = 6 * in_size + 8388608
             + (if 6 * in_size < 201326592 { 6 * in_size }
                else { 201326592 })
+        if has_keep && has_nonkeep {
+            est += if 3 * in_size < 201326592 {
+                3 * in_size
+            } else { 201326592 }
+        }
+        if has_scoped {
+            est += if 2 * in_size < 134217728 {
+                2 * in_size
+            } else { 134217728 }
+        }
+        est
     }
+                        else if mode == 2 && snapshot {
+                            // snapshot: one hex-expanded line per
+                            // value with db/table/column hex
+                            // repeated, so short rows in
+                            // long-named tables expand without a
+                            // size-only bound (measured 16x on
+                            // 200k one-column short rows, worse
+                            // with longer names). The estimate is
+                            // advisory only (24x + 16 MiB); there
+                            // is NO default budget for --snapshot
+                            // -- an explicit --disk-budget is a
+                            // live cap enforced at checkpoints,
+                            // so short rows pass by default and a
+                            // stated cap still refuses closed.
+                            24 * in_size + 16777216
+                        }
                         else if mode == 2 {
-                            // values/snapshot: one hex-expanded line
-                            // per value; 6M-row 4-column bench stream
+                            // values: one hex-expanded line per
+                            // value; 6M-row 4-column bench stream
                             // measured 4.01x input, so 4x refused a
                             // legitimate run -- 6x + 16 MiB margin,
                             // live checkpoints still enforce closed
@@ -11000,8 +11846,9 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                         else if mode == 0 { in_size + 1048576 }
                         else { 1048576 }
     let disk_budget = if disk_budget_arg > 0 { disk_budget_arg }
+                      else if snapshot { 0 }
                       else { disk_estimate }
-    if disk_budget < disk_estimate {
+    if !snapshot && disk_budget < disk_estimate {
         close_quiet_fd(move fd_in)
         let msg = "error: disk budget "
         std.text.push_u64(mut msg, disk_budget)
@@ -11254,7 +12101,8 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         needles: [], needle_pis: [], kept_decoded: [],
         kept_decoded_tags: [],
         key: key.clone(),
-        snapshot: snapshot, snap_lines: [], fk_grp: []
+        snapshot: snapshot, snap_lines: [], fk_grp: [],
+        db_map_old: db_map_old, db_map_new: db_map_new
     }
     let reader = reader_new()
     let out = out_new(if mode == 1 || mode == 4 { 0 } else { 1 })
@@ -11276,7 +12124,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     } else if ok {
         if snapshot {
             out_write_str(mut out, fd_out,
-                "!blood-delta-stream\t3\tblood-mask\t9\n")
+                "!blood-delta-stream\t4\tblood-mask\t9\n")
             if out.failed {
                 ok = pipe_fail(mut pipe, 0,
                                "cannot write output (closed)")
@@ -11321,7 +12169,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         }
     }
     if ok && snapshot {
-        // Completion receipt (Delta v3): the stream is only
+        // Completion receipt (Delta v4): the stream is only
         // committed with this final line, digesting every byte
         // before it plus the input dump, so a truncated or
         // spliced stream refuses in Delta instead of reading
@@ -11332,7 +12180,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
             ok = pipe_fail(mut pipe, 0,
                            "cannot digest snapshot stream (closed)")
         } else {
-            let receipt = "!receipt\t3\tparser=blood-mask/9\tinput_sha256="
+            let receipt = "!receipt\t4\tparser=blood-mask/9\tinput_sha256="
             receipt.push(input_hex)
             receipt.push("\tstream_sha256=")
             receipt.push(stream_hex)
@@ -11354,7 +12202,8 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                     if !first { receipt.push(",") }
                     first = false
                     receipt.push(hex_of(std.bytes.of_str(
-                        ctx.tables[i].db.clone())))
+                        map_db_out(ctx,
+                                   ctx.tables[i].db.clone()))))
                     receipt.push(".")
                     receipt.push(hex_of(std.bytes.of_str(
                         ctx.tables[i].name.clone())))
@@ -11527,13 +12376,14 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("usage: mask [--chunk N|--split K] --copy IN.sql OUT.sql   (identical UNMASKED copy; explicit only)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --check IN.sql")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --values IN.sql")
-    std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v3 stream: schema lines incl. defaults/indexes/enum/set/auto_increment + typed values + completion receipt)")
+    std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v4 stream: schema lines incl. defaults/indexes/enum/set/auto_increment/unmodeled-presence + typed values + completion receipt; no default disk budget, --disk-budget is a live cap)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --lex-only IN.sql   (lexer profile probe)")
     std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
     std.sys.Stdio.eprintln("normal mode streams with bounded memory; --chunk/--split use the in-memory diagnostic pipeline")
     std.sys.Stdio.eprintln("       mask --key-file KEYFILE --mask POLICY IN.sql OUT.sql")
-    std.sys.Stdio.eprintln("       mask --database NAME --mask POLICY IN.sql OUT.sql  (dump without USE)")
+    std.sys.Stdio.eprintln("       mask --database NAME --mask POLICY IN.sql OUT.sql  (dump without USE; --db NAME is the short form, also for --snapshot)")
+    std.sys.Stdio.eprintln("       mask --db-map OLD=NEW --snapshot IN.sql  (rename database OLD to NEW in values/snapshot output; repeatable)")
     std.sys.Stdio.eprintln("       mask --namespace NAME --mask POLICY IN.sql OUT.sql  (scope link domains to one dataset)")
     std.sys.Stdio.eprintln("mask key: --key-file (0600/0400 file) or BLOOD_MASK_KEY env, at least 32 bytes, never a CLI value")
     std.sys.Stdio.eprintln("key length is not entropy: use 32+ random bytes (e.g. openssl rand -hex 32), not a passphrase")
@@ -11548,7 +12398,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("leak-ok names one kept column whose values may contain a masked original; scoped leak-ok= allows only that source column's originals there, other sources still refuse; keep-meta lets COMMENT/enum metadata on a masked column pass")
     std.sys.Stdio.eprintln("plain IN.sql OUT.sql refuses: use --copy for an identical unmasked copy or --mask POLICY to mask; the receipt lists every kept text column (whole-value leak search only, parts of masked values are not caught)")
     std.sys.Stdio.eprintln("collation migration: compare receipt norm classes; migrating collation can merge/split groups, joins not guaranteed preserved")
-    std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom <=12MiB adaptive; beyond a cap the run refuses")
+    std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom <=12MiB adaptive (two filters on the long-needle join); beyond a cap the run refuses")
     std.sys.Stdio.eprintln("BLOOD_MASK_DEBUG_RSS=1 prints phase VmHWM to stderr (memory breakdown)")
 }
 
@@ -11602,6 +12452,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let key_file = ""
     let ns_name = ""
     let init_db = ""
+    let db_map_old: Vec<str> = []
+    let db_map_new: Vec<str> = []
     let rest: Vec<str> = []
     let ai: u64 = 0
     while ai + 1 < args.len()
@@ -11609,12 +12461,41 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             || args[ai] == "--disk-budget"
             || args[ai] == "--key-file"
             || args[ai] == "--namespace"
-            || args[ai] == "--database") {
-        if args[ai] == "--database" {
+            || args[ai] == "--database"
+            || args[ai] == "--db"
+            || args[ai] == "--db-map") {
+        if args[ai] == "--database" || args[ai] == "--db" {
+            // --db NAME is the short form of --database NAME:
+            // the current database for a dump without USE
             if init_db != "" || args[ai + 1] == "" {
                 usage(); return 2
             }
             init_db = args[ai + 1].clone()
+        } else if args[ai] == "--db-map" {
+            // OLD=NEW: rename a database in --values /
+            // --snapshot output (repeatable, no chaining)
+            let spec = args[ai + 1].clone()
+            let sb = std.bytes.of_str(spec)
+            let eq_at: u64 = 0
+            let has_eq = false
+            for k in 0..sb.len() {
+                if sb[k] == 61 { eq_at = k; has_eq = true; break }
+            }
+            if !has_eq || eq_at == 0 || eq_at + 1 >= sb.len() {
+                usage(); return 2
+            }
+            let old_name = spec[0..eq_at].clone()
+            let new_name = spec[eq_at + 1..spec.len()].clone()
+            if old_name == new_name {
+                usage(); return 2
+            }
+            for k in 0..db_map_old.len() {
+                if db_map_old[k] == old_name {
+                    usage(); return 2
+                }
+            }
+            db_map_old.push(old_name)
+            db_map_new.push(new_name)
         } else if args[ai] == "--namespace" {
             if ns_name != "" || !domain_name_ok(args[ai + 1].clone()) {
                 usage(); return 2
@@ -11649,7 +12530,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         ai += 1
     }
     let mode: u64 = 0 // 0 round-trip, 1 check, 2 values, 3 mask, 4 lex-only
-    let snapshot = false // --snapshot: mode 2 + Delta v3 stream
+    let snapshot = false // --snapshot: mode 2 + Delta v4 stream
     let in_path = ""
     let out_path = ""
     let policy_path = ""
@@ -11684,6 +12565,11 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 2
     } else {
         usage()
+        return 2
+    }
+    if db_map_old.len() > 0 && mode != 2 {
+        std.sys.Stdio.eprintln(
+            "error: --db-map renames --values/--snapshot output only (closed; a masked/copied dump keeps its database names)")
         return 2
     }
     if (mode == 0 || mode == 3)
@@ -11814,7 +12700,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         let rc = run_stream(mode, in_path, out_path, move pols,
                             key, disk_budget_arg, init_db,
-                            debug_flag, snapshot)
+                            debug_flag, snapshot,
+                            db_map_old, db_map_new)
         if mode == 0 && rc == 0 {
             std.sys.Stdio.eprintln("warning: --copy wrote an identical UNMASKED copy; no masking was performed (use --mask POLICY to mask)")
         }
@@ -11834,7 +12721,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                } }
     let pmode = if mode == 1 { 0 } else { mode }
     let (ok, pos, err, stats, out, text) = process(
-        data, lex_mode, lex_n, pmode, move pols, key, init_db)
+        data, lex_mode, lex_n, pmode, move pols, key, init_db,
+        db_map_old, db_map_new)
     if !ok {
         // closed: nothing is written, an existing OUT is untouched
         let msg = "error: "

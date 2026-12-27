@@ -195,7 +195,7 @@ test "mask pipeline: ci join pseudonyms, missing policy, trigger" {
         "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n`synthetic`.`b`.`email` mask email\n"))
     assert okp
     let (ok1, _p1, _e1, _st1, out1, _t1) = process(
-        std.bytes.of_str(sql), 0, 0, 3, move pols, "synthetic-key", "")
+        std.bytes.of_str(sql), 0, 0, 3, move pols, "synthetic-key", "", [], [])
     assert ok1
     assert !contains_ci(out1, std.bytes.of_str("zed@example.test"))
     // both pseudonyms identical: the masked value occurs twice
@@ -215,7 +215,7 @@ test "mask pipeline: ci join pseudonyms, missing policy, trigger" {
         "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n"))
     assert okp2
     let (ok2, _p2, _e2, _st2, _o2, _t2) = process(
-        std.bytes.of_str(sql), 0, 0, 3, move pols2, "synthetic-key", "")
+        std.bytes.of_str(sql), 0, 0, 3, move pols2, "synthetic-key", "", [], [])
     assert !ok2
     // trigger refuses in mask mode even with complete policy
     let sql3 = sql.clone()
@@ -224,7 +224,7 @@ test "mask pipeline: ci join pseudonyms, missing policy, trigger" {
         "`synthetic`.`a`.`id` keep\n`synthetic`.`a`.`email` mask email\n`synthetic`.`b`.`id` keep\n`synthetic`.`b`.`email` mask email\n"))
     assert okp3
     let (ok3, _p3, _e3, _st3, _o3, _t3) = process(
-        std.bytes.of_str(sql3), 0, 0, 3, move pols3, "synthetic-key", "")
+        std.bytes.of_str(sql3), 0, 0, 3, move pols3, "synthetic-key", "", [], [])
     assert !ok3
 }
 
@@ -576,4 +576,84 @@ test "v10 decoded kept values" {
     let (s10, _d10) = kept_decoded_value(
         std.bytes.of_str("12345"), 1)
     assert s10 == 0
+}
+
+test "v12 suffix terminals, slash form, null extras, note verbosity" {
+    // AC enumerates every needle ending at one position:
+    // "Exampleton" is a differing-source suffix of the longer
+    // "Alice Exampleton" and must stay visible in the chain
+    let needles: Vec<Vec<u8>> = [
+        std.bytes.of_str("Alice Exampleton"),
+        std.bytes.of_str("Exampleton"),
+        std.bytes.of_str("ampleton")]
+    let pis: Vec<u64> = [3, 5, 7]
+    let ac = ac_build(needles, pis)
+    let hay = std.bytes.of_str("call Alice Exampleton please")
+    let (found, mend, mnode) = ac_scan_match(mut ac, hay, 0)
+    assert found && mend == 21
+    let seen_pis: Vec<u64> = []
+    let tnode = mnode.to_i64()
+    while tnode >= 0 {
+        let tn = tnode.to_u64()
+        tnode = ac.out_link[tn]
+        if ac.term_len[tn] > 0 { seen_pis.push(ac.term_pi[tn]) }
+    }
+    assert seen_pis.len() == 3
+    assert seen_pis[0] == 3 && seen_pis[1] == 5
+        && seen_pis[2] == 7
+    // JSON \/ form staged whenever a slash is present, even
+    // with no quote/backslash/control in the original
+    let modes = needle_form_modes(
+        std.bytes.of_str("path/to/secret"))
+    let has8 = false
+    let has24 = false
+    for mi in 0..modes.len() {
+        if modes[mi] == 8 { has8 = true }
+        if modes[mi] == 24 { has24 = true }
+    }
+    assert has8 && has24
+    assert bytes_eq(
+        needle_escape_form(std.bytes.of_str("path/to"), 8),
+        std.bytes.of_str("path\\/to"))
+    assert bytes_eq(
+        needle_escape_form(std.bytes.of_str("path/to"), 24),
+        std.bytes.of_str("path\\\\/to"))
+    // short original after a JSON \n / \t escape: boundary;
+    // after a plain word byte: not
+    let jn = std.bytes.of_str("a\\nRose")
+    assert boundary_ok_mem(jn, 3, 7)
+    let jt = std.bytes.of_str("a\\tRose")
+    assert boundary_ok_mem(jt, 3, 7)
+    let jw = std.bytes.of_str("anRose")
+    assert !boundary_ok_mem(jw, 2, 6)
+    // binary null from 0x: decoded bytes are an extra needle;
+    // trailing spaces: trimmed variant; plain value: none
+    let ex1 = null_extra_needles("varbinary",
+                                 std.bytes.of_str("0x416c696365"),
+                                 true)
+    assert ex1.len() == 1
+        && bytes_eq(ex1[0], std.bytes.of_str("Alice"))
+    let ex2 = null_extra_needles("varchar",
+                                 std.bytes.of_str("Alice  "), false)
+    assert ex2.len() == 1
+        && bytes_eq(ex2[0], std.bytes.of_str("Alice"))
+    assert null_extra_needles("bigint",
+                              std.bytes.of_str("0x416c696365"),
+                              true).len() == 0
+    assert null_extra_needles("varchar",
+                              std.bytes.of_str("Alice"),
+                              false).len() == 0
+    // NOTE_VERBOSITY exact header + closing, nothing else
+    let nv1 = std.bytes.of_str(
+        "/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */")
+    assert is_note_verbosity_cond(nv1, 0, nv1.len())
+    let nv2 = std.bytes.of_str(
+        "/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */")
+    assert is_note_verbosity_cond(nv2, 0, nv2.len())
+    let nv3 = std.bytes.of_str(
+        "/*M!100616 SET NOTE_VERBOSITY=2 */")
+    assert !is_note_verbosity_cond(nv3, 0, nv3.len())
+    let nv4 = std.bytes.of_str(
+        "/*!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */")
+    assert !is_note_verbosity_cond(nv4, 0, nv4.len())
 }
