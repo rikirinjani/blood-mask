@@ -1,0 +1,3 @@
+USE `synthetic`;
+CREATE TABLE `t` (`id` int, `name` varchar(100) COLLATE utf8mb4_general_ci, UNIQUE KEY `uq_n` (`name`(3))) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO `t` VALUES (1,'alice example'),(2,'bob example');

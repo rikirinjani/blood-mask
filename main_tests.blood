@@ -504,3 +504,36 @@ test "v7 leak boundary, bloom sizing" {
     assert prefix_key(std.bytes.of_str("Rose"), 4)
         == prefix_key(std.bytes.of_str("rose"), 4)
 }
+
+test "v9 escaped needle forms, sandbox, whole-needle hash" {
+    // SQL backslash / doubled / JSON forms of one original
+    let orig = std.bytes.of_str("Bob O'Example")
+    assert bytes_eq(needle_escape_form(orig, 1),
+                    std.bytes.of_str("Bob O\\'Example"))
+    assert bytes_eq(needle_escape_form(orig, 3),
+                    std.bytes.of_str("Bob O''Example"))
+    let dq = std.bytes.of_str("Bob \"Q\" Example")
+    assert bytes_eq(needle_escape_form(dq, 6),
+                    std.bytes.of_str("Bob \\\"Q\\\" Example"))
+    assert bytes_eq(needle_escape_form(dq, 20),
+                    std.bytes.of_str("Bob \\\\\\\"Q\\\\\\\" Example"))
+    let bs = std.bytes.of_str("DOMAIN\\alice")
+    assert bytes_eq(needle_escape_form(bs, 1),
+                    std.bytes.of_str("DOMAIN\\\\alice"))
+    // no specials: no extra forms; specials: forms present
+    assert needle_form_modes(
+        std.bytes.of_str("alice@example.test")).len() == 0
+    assert needle_form_modes(orig).len() > 0
+    // sandbox exactness
+    let sb = std.bytes.of_str(
+        "/*M!999999\\- enable the sandbox mode */")
+    assert is_sandbox_cond(sb, 0, sb.len())
+    let payload = std.bytes.of_str("/*M! ,(2,'x') */")
+    assert is_maria_cond(payload, 0, payload.len())
+    assert !is_sandbox_cond(payload, 0, payload.len())
+    // whole-needle hash: case-insensitive, suffix-sensitive
+    assert hash64_lower(std.bytes.of_str("Townvill1"))
+        == hash64_lower(std.bytes.of_str("townvill1"))
+    assert hash64_lower(std.bytes.of_str("Townvill1"))
+        != hash64_lower(std.bytes.of_str("Townvill2"))
+}

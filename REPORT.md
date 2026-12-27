@@ -874,3 +874,145 @@ v6/v7/v8 pseudonyms join.
   v1 on the agreed 4 GiB/50 MiB gate.
 - Views/triggers/routines, GTID_PURGED, drop disposition
   still refuse/not implemented; lint advice not cleaned.
+
+## Round 9 — escaped leak, /*M!, spill names, shared prefix (2026-12-27)
+
+Per Duet seq 830 / Dots seq 832 (both read and ran the v1
+source; freeze/public-readiness verdicts retracted).
+Judgement: take both, all six Duet fix-first points plus
+Dots' prefix-unique and chunk-mode points. Local only,
+synthetic only, nothing published/pushed. `main.blood`
+9,275 -> 10,039 lines, `main_tests.blood` 506 -> 539, new
+`gate9.py` 360, binary `mask` 792,064 B. `blood check` ok,
+`blood test` 23/23, `blood lint` 237 advice/warning lines
+(needless-clone family plus pre-existing warnings, not
+cleaned). HMAC prefix stays blood-mask/v6: v6-v9 fakes join.
+
+### What was fixed
+
+- **Escaped-form leak search (830.1)**: each distinct whole
+  original stages, beside its raw normalised form, the
+  canonical escaped forms a dump/JSON writer produces --
+  SQL backslash (mysqldump and generic tab/bs/ff variants),
+  doubled quotes (literal and escaped controls, single-
+  backslash variant), JSON, JSON ensure-ascii, JSON `\/`,
+  SQL-escaped JSON (both quote styles), backtick-doubled --
+  generated one at a time, deduped by lower-case hash, in
+  both pipelines. `Bob O\'Example`, `O''Example`,
+  `DOMAIN\\alice`, a two-line address (`\n` and literal),
+  JSON holding `\"` quotes, and an escaped copy in a comment
+  all refuse now, sentinel untouched; clean escaped values
+  pass. Values with no special bytes stage one needle as
+  before. Stated bounds (README): only whole values are
+  searched, mixed/non-canonical escaping and escaped forms
+  of originals over 4 MiB may not be caught, hex/binary kept
+  literals are not decoded, non-ASCII case is not folded,
+  `-- Host: / Database:` header lines are copied as they are.
+- **Trailing-space needle (830.2)**: the staged needle is
+  the normalised form (lower-case, pad-space trimmed), not
+  the first row's original, in both pipelines; searchable /
+  too-short is judged on the normalised form. Padded-first,
+  trimmed-first and only-padded rows with a trimmed kept
+  note all refuse.
+- **MariaDB `/*M!` (830.3)**: `/*M! ... */` lexes as a
+  conditional comment in both lexers; only the exact
+  sandbox line passes (as a statement prefix or in the
+  header cond sequence), any other `/*M!` payload refuses
+  in mask, `--chunk` and round-trip modes, including the
+  `VALUES (1,...) /*M! ,(2,...) */` row-smuggling form.
+  `/*+` optimizer-hint comments refuse too.
+- **Spill names (830.4)**: partition/candidate files are
+  short counter names (`s<n>`) inside the private work dir;
+  the seed is no longer appended to the parent path at every
+  recursive split, so depth cannot pass 255 bytes. Gate9
+  runs the shared-prefix scale case under a 160-char output
+  name; gate7's 400k-people case passes again.
+- **Shared prefixes (830.5)**: long-needle exact
+  verification is a length+hash join -- needles partition
+  by `hash64_lower(whole needle)`, each Bloom candidate
+  emits one (hash, len, pos) record per distinct needle
+  length (incremental FNV over the candidate segment),
+  routed to the same partition for a hash-map lookup plus
+  exact byte compare. Needles over 4096 bytes verify by
+  exact prefix + SHA-256 as before. Gate9: 120,000 distinct
+  `https://example.test/u<i>` masked with kept
+  `https://example.test/r<i>` refs finish in 1.4 s at
+  13.2 MiB isolated RSS (v8: 16k rows 78 s), no leftovers;
+  one kept ref equal to a masked link at 20k scale refuses.
+  Extra probes (not gates): 500k `Townvill<i>` masked with
+  kept Townvill refs 4.9 s rc=0; 50k values sharing a
+  >64-char prefix 0.75 s; escaped names at 30k scale clean
+  pass / one escaped leak refuses; a 5000-byte needle among
+  30k spilled needles clean pass / kept copy refuses.
+- **Prefix-unique mask (832)**: `mask` on a prefix-length
+  PRIMARY/UNIQUE column (`UNIQUE KEY (name(3))`, composite,
+  functional-index expression) refuses at CREATE TABLE
+  naming the key; a prefix covering the whole fake length
+  passes, plain prefix KEY passes, keep/null unaffected.
+- **Chunk output 0600 (832)**: `--chunk`/`--split` write
+  via an exclusive 0600 temp + rename, matching normal mode
+  (was `write_atomic` 0644).
+- **README limits (830.6)**: "must find nothing" replaced
+  with the bounded statement above (whole values only,
+  canonical escaped forms, hex not decoded, non-ASCII case
+  not folded, Host/Database header copied as-is), plus the
+  prefix-unique, `/*M!`, spill-name and hash-join notes.
+
+### Gate results
+
+- blood test 23/23; gate 20+14, gate2 55/55, gate3 30/30,
+  gate4 21/21 (16 MiB literal RSS 19.6 MiB), gate5 30/30,
+  gate6 23/23, gate7 32/32, gate8 17/17, gate9 **35/35** --
+  escaped forms (apostrophe/doubled/backslash/newline/
+  dquote/comment/mixed/JSON), trailing-space both orders,
+  `/*M!` payload/sandbox/hint, prefix-unique (single/
+  composite/functional/full-prefix/keep/plain KEY), chunk
+  and normal output 0600, shared-prefix 120k time/RSS +
+  leak-at-scale, README limit phrases.
+- 1M phones isolated RSS is now 20.0 MiB in gate6/gate7
+  (was 11.2 MiB in v7): the candidate-record join touches
+  more allocator state; still under the 50 MiB gate, printed
+  as measured.
+
+### Failed / untested / not taken (v9)
+
+- No local MariaDB/MySQL: the `/*M!` refusal and sandbox
+  pass are parser-level; no new server load this round.
+  Duet's 830 server findings are the reference.
+- Mixed/non-canonical escaping of one copy (one quote `\'`,
+  the next `''`), escaped forms of originals over 4 MiB,
+  hex/binary-encoded copies, percent/HTML-encoded copies,
+  and part-of-value copies are not caught; README states
+  each bound. Needles over 4096 bytes sharing one prefix
+  with many kept candidates still verify per candidate
+  (SHA-256 of the segment), so that contrived shape is not
+  claimed linear.
+- Duet's can-wait list not taken this round: utf8mb3/latin1
+  charsets, masked `DEFAULT ''`, `--add-drop-database`,
+  Blood 0.0.23 move, room names/seq numbers in docs.
+  Views/triggers/routines, GTID_PURGED, drop disposition
+  still refuse/not implemented; lint not cleaned.
+
+---
+
+## Snapshot producer for blood-delta v2 (2026-12-27)
+
+Added `mask --snapshot IN.sql` (streaming only; `--chunk`/
+`--split` refuse) emitting the Delta v2 stream: v2 header, one
+`!schema` line per CREATE TABLE (canonicalised type descriptors,
+PK, FK groups incl. composite), `!drop` for dropping a known
+empty table (dropping a table with emitted rows refuses),
+typed value lines (`bytes` kind for X/B literals and unsigned
+0x/0b with leading zero bytes preserved; signed hex stays
+number), and a final completion receipt (stream SHA-256 over
+exact preceding bytes, input SHA-256, record/table/per-table
+row counts incl. empty tables) appended only after successful
+parse, stream copied to stdout only on success. Mode-2 disk
+estimate recalibrated 4x+1MiB -> 6x+16MiB after the 6M-row
+bench stream measured 5.4x its dump and the old estimate
+refused a legitimate run; live checkpoint enforcement kept.
+Regression: blood check ok, test 23/23, gate2 55/55, gate3
+30/30, gate4 21/21, gate8 17/17, gate9 35/35; Delta gate
+covers snapshot integration + truncation refusal. Synthetic
+only, local, nothing published. Descriptors omit defaults,
+non-PK indexes, enum/set members, auto_increment.
