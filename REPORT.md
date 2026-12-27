@@ -2022,3 +2022,142 @@ pseudonyms still join.
   machine, as before).
 - Disk estimate remains a heuristic; shapes past it
   refuse closed naming --disk-budget.
+
+## Round 18 — explicit opt-in below disk preflight estimate (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. External review
+(Dots962 on v17, optional refinement, owner-approved):
+the conservative estimate (masked+kept 12x input) left a
+user who knows the free space between the actual peak
+and the estimate unable to state it as a hard cap,
+because an explicit `--disk-budget` below the estimate
+refused preflight. Experimental, unaudited `std.crypto`,
+no absence claim. HMAC prefix stays `blood-mask/v6`,
+pseudonyms still join.
+
+### Design
+
+- Flag: `--disk-budget BYTES --disk-budget-below-estimate`
+  (boolean companion), not a second budget flag
+  (`--disk-budget-hard BYTES`). One budget value with one
+  duplicate/parse path, the waiver is a separate explicit
+  act that cannot be typed by accident while setting a
+  number, and the receipt can name the waiver
+  (`below_estimate_opt_in=used/unused`) independently of
+  the amount. Either order in the prefix options works.
+- Semantics: the flag waives only the preflight refusal
+  (`disk_preflight_refuses` pure core, unit-tested). The
+  budget then is the hard live cap exactly as before:
+  checkpoint observation, reserve-before-write, atomic
+  temp+rename output (sentinel untouched on any refusal),
+  spill/temp cleanup on success and refusal. No flag =
+  unchanged: default budget is the estimate, an explicit
+  budget below it refuses preflight with nothing created
+  (the refusal now also names the opt-in). Opt-in with a
+  budget at/above the estimate is receipted
+  `below_estimate_opt_in=unused`; a live-cap refusal
+  under the waiver notes `below_estimate_opt_in=used`.
+  The flag waives nothing else (leak refusal gated).
+- Closed edges: opt-in without `--disk-budget` refuses
+  (no cap to accept; the default is the estimate);
+  duplicated flag/budget, zero/non-numeric budget,
+  `--disk-budget-below-estimate=1`, and the flag after
+  the mode all refuse rc 2. `--chunk`/`--split` refuse a
+  stated budget with or without the flag (in-memory
+  diagnostic, no disk cap to enforce -- refusing beats
+  silently ignoring a hard cap; plain `--chunk` output
+  is gated identical to the plain opt-in output).
+  `--snapshot` refuses the flag as redundant: its
+  `--disk-budget` is already a live cap only (no default
+  budget, no preflight refusal), so the waiver would
+  claim something that never happened; snapshot budget
+  behaviour itself is unchanged (below-estimate passes,
+  below-actual-need refuses on the live cap, stdout
+  empty). `--copy`/`--values` take the same opt-in;
+  `--check`/`--lex-only` preflight too (no disk receipt
+  in those modes, as with an explicit budget before).
+
+### Gate results
+
+- blood check ok; blood test 30/30 (1 executed, 29
+  cached; new asserts pin the preflight decision core:
+  below-estimate refuses without opt-in, proceeds with
+  it, at/above never refuses, snapshot never refuses
+  preflight, used/unused distinction).
+- gate18 **38/38**: default/at-estimate unchanged with
+  no opt-in note; below-estimate without flag refuses
+  preflight (sentinel, no leftovers, refusal names
+  estimate + opt-in); opt-in both orders succeeds on a
+  join fixture (same email same fake across tables,
+  different email different fake, kept notes unchanged,
+  originals absent, output byte-identical to the plain
+  run, receipt used, peak <= budget < estimate);
+  opt-in at estimate receipted unused; leak still
+  refuses under opt-in. Scale shape (gate17 short-row
+  shape at 50k rows, budget derived from the measured
+  peak/estimate in-gate, not hard-coded): input
+  2,950,365 B, estimate 79,197,368 B, peak
+  40,650,365 B (51.3% of estimate, 13.78x input); mid
+  budget 59,923,866 B refuses preflight without the
+  flag and succeeds with it (peak unchanged, originals
+  absent, kept notes present); budget at exactly the
+  measured peak passes, peak-1 and peak/2 refuse on
+  the live cap (sentinel untouched, no leftovers,
+  refusal notes the opt-in, no preflight wording).
+  Copy (below-estimate refuse / opt-in pass, identical
+  output) and values (refuse with empty stdout / opt-in
+  pass / below-need live-cap refuse) covered; snapshot
+  unchanged + redundant-flag refusal; plain `--chunk`
+  identical output, chunk/split + budget + opt-in rc 2;
+  7 usage errors rc 2 with sentinel untouched;
+  `--help`/README document the flag.
+- blood lint rc 1 (321 advice/warning lines, same count
+  as v17; the new preflight cores are `priv fn` so they
+  add no bool-flag advice).
+- All prior gates re-run on the final binary: gate
+  14/14 refused+sentinel, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23, gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 25/25, gate11
+  43/43, gate12 38/38, gate13 33/33, gate14 64/64,
+  gate15 98/98, gate16 170/170, gate17 56/56 (both 1M
+  shapes still pass the default budget; explicit budget
+  at the old estimate still refuses preflight without
+  the new flag).
+- Files: `main.blood` (v18 header, preflight core +
+  waiver, receipt/refusal notes, CLI flag + usage),
+  `main_tests.blood` (preflight decision asserts),
+  `gate18.py` (new), `README.md` (disk-budget opt-in
+  section, snapshot redundancy note, gate18 line),
+  `REPORT.md`, rebuilt `mask` binary, generated
+  `fixtures18/`/`out18/` gate artefacts (plus
+  regenerated prior-gate artefacts). Nothing else
+  touched; no push, no Common Room post.
+
+### Failed / untested / not taken (v18)
+
+- The waiver does not make the estimate a bound or the
+  peak predictable: a below-estimate budget chosen from
+  a different shape's peak can still refuse mid-run on
+  the live cap (closed, output untouched). README says
+  to leave margin unless the peak is known for that
+  shape; budgeting at exactly a measured peak is gated
+  for the same input/policy only.
+- `--disk-budget-hard BYTES` as a single-flag spelling
+  was not taken (two budget spellings would need
+  conflict rules and could be typed by accident; see
+  Design). No environment-variable or policy-file form.
+- `--check`/`--lex-only` take the waiver for preflight
+  but print no disk receipt (unchanged from an explicit
+  budget there), so the waiver is not receipt-auditable
+  in those two modes; they create no output/spill.
+- Not re-run: the gate17 1M shapes under a
+  below-estimate opt-in budget (the 50k shape plus
+  peak/peak-1 pin the mechanism; the 1M default-budget
+  runs are in gate17 above), any real-server load (no
+  MariaDB/MySQL on this machine, as before), and a
+  genuinely full disk (Blood std has no free-space
+  query; preflight is budget vs estimate, live cap is
+  observed temp+spill bytes).
+- Disk estimate remains a heuristic; shapes past it
+  refuse closed naming --disk-budget.

@@ -1,0 +1,4 @@
+`synthetic`.`a`.`email` mask link=email
+`synthetic`.`a`.`note` keep
+`synthetic`.`b`.`email` mask link=email
+`synthetic`.`b`.`note` keep

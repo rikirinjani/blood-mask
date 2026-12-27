@@ -1,6 +1,30 @@
 namespace mask
 
-// blood-mask v17 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v18 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v18 (external review): explicit opt-in below the disk
+// preflight estimate. The estimate is conservative (v17:
+// masked+kept 12x input; a 50k short-row shape peaks at
+// ~51% of it, the gate17 1M shape at ~64%), so a user who
+// knows the free space between the actual peak and the
+// estimate could not state it as a hard cap: an explicit
+// --disk-budget below the estimate refused preflight.
+// --disk-budget BYTES --disk-budget-below-estimate now
+// accepts that budget as the hard live cap instead: the
+// preflight refusal is waived, live checkpoint /
+// reserve-before-write enforcement, atomic temp+rename
+// output and spill cleanup are unchanged, and the disk
+// receipt notes below_estimate_opt_in=used (or =unused
+// when the budget was at/above the estimate anyway) so
+// the waiver is auditable against budget/estimate/peak.
+// Without the flag nothing changes: no budget means the
+// estimate, an explicit budget below it still refuses
+// preflight with nothing created. The flag needs an
+// explicit --disk-budget (no budget = no cap to waive
+// into), refuses duplicated, with --chunk/--split (the
+// in-memory diagnostic has no disk budget to enforce),
+// and with --snapshot (its --disk-budget is already a
+// live cap only, so the waiver would be a no-op claim).
+// HMAC prefix stays blood-mask/v6.
 // v17 (external review): the masked+kept part of the disk
 // preflight estimate is 12x input, not 3x. Live temp+spill
 // scales with the number of values (fixed-size distinct /
@@ -9740,6 +9764,9 @@ struct Pipe {
     // writers a checkpoint is summing (conservative estimate)
     disk_budget: u64, disk_estimate: u64, disk_peak: u64,
     disk_base: u64, disk_tick: u64, temp_path: str,
+    // v18: --disk-budget-below-estimate opt-in was given;
+    // only "used" when disk_budget < disk_estimate
+    disk_below_estimate: bool,
     snapshot: bool, snap_records: u64
 }
 
@@ -9830,7 +9857,12 @@ fn disk_observe(mut pipe: Pipe, live: u64) -> bool {
         std.text.push_u64(mut msg, live)
         msg.push(" > budget ")
         std.text.push_u64(mut msg, pipe.disk_budget)
-        msg.push(" bytes (closed; raise --disk-budget)")
+        msg.push(" bytes (closed;")
+        if pipe.disk_below_estimate
+            && pipe.disk_budget < pipe.disk_estimate {
+            msg.push(" below_estimate_opt_in=used;")
+        }
+        msg.push(" raise --disk-budget)")
         return pipe_fail(mut pipe, 0, msg)
     }
     true
@@ -9843,6 +9875,26 @@ fn disk_observe(mut pipe: Pipe, live: u64) -> bool {
 // refuse before writing any of it. Pure core for unit tests.
 fn disk_reserve_ok(live: u64, extra: u64, budget: u64) -> bool {
     budget == 0 || live + extra <= budget
+}
+
+// Preflight decision (v18), pure core for unit tests: an
+// explicit budget below the estimate refuses before
+// anything is created, unless the user opted in with
+// --disk-budget-below-estimate, in which case the budget
+// is the hard live cap. Snapshot never refuses preflight
+// (its budget is already a live cap only, and the opt-in
+// flag is refused there as a no-op). The default budget
+// equals the estimate, so budget < estimate can only be
+// an explicit --disk-budget.
+priv fn disk_preflight_refuses(budget: u64, estimate: u64,
+                          snapshot: bool,
+                          below_opt_in: bool) -> bool {
+    !snapshot && budget < estimate && !below_opt_in
+}
+
+priv fn disk_below_estimate_used(budget: u64, estimate: u64,
+                            below_opt_in: bool) -> bool {
+    below_opt_in && budget < estimate
 }
 
 fn disk_reserve(mut pipe: Pipe, live: u64, extra: u64) -> bool {
@@ -13418,8 +13470,11 @@ fn remove_work_dir(path: str) needs { std.sys.Fs } {
 // auto-deleted by a later run (it may belong to a live run), and
 // no secure-erasure claim is made. Disk budget: preflight
 // estimate from input size refuses before anything is created if
-// --disk-budget is below it; live temp+spill bytes are then
-// observed at checkpoints and the run refuses past the budget.
+// --disk-budget is below it, unless --disk-budget-below-estimate
+// opts in to that budget as the hard live cap (v18; receipted
+// below_estimate_opt_in=used/unused); live temp+spill bytes are
+// then observed at checkpoints and the run refuses past the
+// budget either way.
 // Blood std has no free-space query, so preflight is budget vs
 // estimate, not vs actual free space (untested on a full disk
 // beyond the RLIMIT_FSIZE write-failure gate).
@@ -13449,7 +13504,8 @@ fn sha256_file_hex(path: str) -> str needs { std.sys.Fs } {
 
 fn run_stream(mode: u64, in_path: str, out_path: str,
               move pols: Vec<Pol>, key: str,
-              disk_budget_arg: u64, init_db: str,
+              disk_budget_arg: u64, disk_below_estimate: bool,
+              init_db: str,
               debug_rss_flag: bool, snapshot: bool,
               move db_map_old: Vec<str>,
               move db_map_new: Vec<str>) -> u8
@@ -13490,7 +13546,9 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         // heuristic: extreme shapes past it refuse closed
         // naming --disk-budget, and an explicit budget below
         // the estimate still refuses preflight (snapshot
-        // excepted), so this also raises that bar.
+        // excepted) unless --disk-budget-below-estimate
+        // opts in to it as the hard live cap (v18), so this
+        // also raises that bar for the default path.
         // Per-source needle duplication (the same original
         // staged once per source column so a scoped allowance
         // cannot hide another source) is counted only when a
@@ -13553,7 +13611,9 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     let disk_budget = if disk_budget_arg > 0 { disk_budget_arg }
                       else if snapshot { 0 }
                       else { disk_estimate }
-    if !snapshot && disk_budget < disk_estimate {
+    if disk_preflight_refuses(disk_budget, disk_estimate,
+                              snapshot,
+                              disk_below_estimate) {
         close_quiet_fd(move fd_in)
         let msg = "error: disk budget "
         std.text.push_u64(mut msg, disk_budget)
@@ -13561,7 +13621,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         std.text.push_u64(mut msg, disk_estimate)
         msg.push(" bytes for input ")
         std.text.push_u64(mut msg, in_size)
-        msg.push(" bytes (closed; nothing created; raise --disk-budget to override)")
+        msg.push(" bytes (closed; nothing created; raise --disk-budget, or add --disk-budget-below-estimate to accept this budget as the hard live cap)")
         std.sys.Stdio.eprintln(msg)
         return 2
     }
@@ -13723,6 +13783,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         disk_budget: disk_budget, disk_estimate: disk_estimate,
         disk_peak: 0, disk_base: 0, disk_tick: 0,
         temp_path: temp_path.clone(),
+        disk_below_estimate: disk_below_estimate,
         snapshot: snapshot, snap_records: 0
     }
     if mode == 3 && key != "" {
@@ -14019,6 +14080,17 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                 dmsg.push(" peak_observed=")
                 std.text.push_u64(mut dmsg, pipe.disk_peak)
                 dmsg.push(" work=private-0700 files=0600")
+                if pipe.disk_below_estimate {
+                    // v18 audit note: used = the waiver let a
+                    // below-estimate budget start (budget /
+                    // estimate / peak above are the numbers);
+                    // unused = budget was at/above estimate
+                    dmsg.push(if disk_below_estimate_used(
+                        pipe.disk_budget, pipe.disk_estimate,
+                        pipe.disk_below_estimate) {
+                        " below_estimate_opt_in=used"
+                    } else { " below_estimate_opt_in=unused" })
+                }
                 std.sys.Stdio.eprintln(dmsg)
             }
             if mode == 3 {
@@ -14087,6 +14159,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --lex-only IN.sql   (lexer profile probe)")
     std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
+    std.sys.Stdio.eprintln("       mask --disk-budget BYTES --disk-budget-below-estimate [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql]  (opt-in: accept a budget below the conservative preflight estimate as the hard live cap; without it a below-estimate budget refuses preflight, nothing created; live checkpoints still refuse past the budget, receipt notes below_estimate_opt_in=used/unused; needs --disk-budget, not with --chunk/--split or --snapshot, whose budget is already a live cap)")
     std.sys.Stdio.eprintln("normal mode streams with bounded memory; --chunk/--split use the in-memory diagnostic pipeline")
     std.sys.Stdio.eprintln("       mask --key-file KEYFILE --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --database NAME --mask POLICY IN.sql OUT.sql  (dump without USE; --db NAME is the short form, also for --snapshot)")
@@ -14156,6 +14229,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lex_mode: u64 = 0
     let lex_n: u64 = 0
     let disk_budget_arg: u64 = 0
+    let disk_below_estimate = false // v18 opt-in, see usage
     let key_file = ""
     let ns_name = ""
     let init_db = ""
@@ -14163,15 +14237,24 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let db_map_new: Vec<str> = []
     let rest: Vec<str> = []
     let ai: u64 = 0
-    while ai + 1 < args.len()
-        && (args[ai] == "--chunk" || args[ai] == "--split"
-            || args[ai] == "--disk-budget"
-            || args[ai] == "--key-file"
-            || args[ai] == "--namespace"
-            || args[ai] == "--database"
-            || args[ai] == "--db"
-            || args[ai] == "--db-map") {
-        if args[ai] == "--database" || args[ai] == "--db" {
+    while ai < args.len()
+        && (args[ai] == "--disk-budget-below-estimate"
+            || (ai + 1 < args.len()
+                && (args[ai] == "--chunk" || args[ai] == "--split"
+                    || args[ai] == "--disk-budget"
+                    || args[ai] == "--key-file"
+                    || args[ai] == "--namespace"
+                    || args[ai] == "--database"
+                    || args[ai] == "--db"
+                    || args[ai] == "--db-map"))) {
+        let step: u64 = 2
+        if args[ai] == "--disk-budget-below-estimate" {
+            // boolean opt-in (v18): no value; duplicated
+            // refuses like every other prefix option
+            if disk_below_estimate { usage(); return 2 }
+            disk_below_estimate = true
+            step = 1
+        } else if args[ai] == "--database" || args[ai] == "--db" {
             // --db NAME is the short form of --database NAME:
             // the current database for a dump without USE
             if init_db != "" || args[ai + 1] == "" {
@@ -14226,9 +14309,23 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 lex_n = n
             }
         }
-        ai += 2
+        ai += step
     }
-    if disk_budget_arg != 0 && lex_mode != 0 {
+    if disk_below_estimate && disk_budget_arg == 0 {
+        // the opt-in waives preflight for an explicit
+        // budget; with no budget there is no cap to accept
+        // (the default is the estimate itself)
+        std.sys.Stdio.eprintln(
+            "error: --disk-budget-below-estimate needs an explicit --disk-budget BYTES (closed; without one the budget is the preflight estimate)")
+        usage()
+        return 2
+    }
+    if (disk_budget_arg != 0 || disk_below_estimate)
+        && lex_mode != 0 {
+        // --chunk/--split: in-memory diagnostic, no spill
+        // or live disk cap to enforce, so a stated budget
+        // (with or without the opt-in) refuses rather than
+        // being silently ignored
         usage()
         return 2
     }
@@ -14277,6 +14374,14 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if db_map_old.len() > 0 && mode != 2 {
         std.sys.Stdio.eprintln(
             "error: --db-map renames --values/--snapshot output only (closed; a masked/copied dump keeps its database names)")
+        return 2
+    }
+    if disk_below_estimate && snapshot {
+        // snapshot --disk-budget is already a live cap only
+        // (no preflight refusal, no default budget), so the
+        // opt-in would claim a waiver that never happened
+        std.sys.Stdio.eprintln(
+            "error: --disk-budget-below-estimate is redundant with --snapshot (closed; a snapshot --disk-budget is already a live cap only, not refused preflight)")
         return 2
     }
     if (mode == 0 || mode == 3)
@@ -14406,7 +14511,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if v == "1" { debug_flag = true }
         }
         let rc = run_stream(mode, in_path, out_path, move pols,
-                            key, disk_budget_arg, init_db,
+                            key, disk_budget_arg,
+                            disk_below_estimate, init_db,
                             debug_flag, snapshot,
                             db_map_old, db_map_new)
         if mode == 0 && rc == 0 {

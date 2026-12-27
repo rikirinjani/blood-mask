@@ -113,6 +113,7 @@ python3 gate14.py                     # JSON member names, kept TEXT JSON object
 python3 gate15.py                     # ASCII-only JSON needle (nested/JSON-lines/truncated/log-prefix), hit=member_name|value, snapshot view/trigger surrounding lines
 python3 gate16.py                     # whole-text JSON unescape (log/JSON-lines/truncated/JSON-in-JSON/form, short+accented), iterative JSON depth 99/100/101/500 + json_depth_over_limit receipt
 python3 gate17.py                     # disk estimate 12x masked+kept term, 1M short-row + 1M accented/kept-JSON default budget, explicit-budget semantics, escaped-copy shapes
+python3 gate18.py                     # --disk-budget-below-estimate opt-in: below-estimate hard live cap, default unchanged, receipt note, copy/values/snapshot/chunk, usage errors
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
@@ -290,7 +291,9 @@ bound (measured ~16x input; the advisory estimate printed is
 24x input + 16 MiB), so a default cap refused legitimate
 short-row snapshots. An explicit `--disk-budget BYTES` is a
 live cap on temp bytes, checkpoint-enforced closed, and is
-not refused preflight for sitting below the estimate.
+not refused preflight for sitting below the estimate (so
+`--disk-budget-below-estimate` refuses with `--snapshot` as
+redundant -- there is no preflight waiver to claim).
 `--values` keeps its 6x + 16 MiB default. `--db NAME` is the
 short form of `--database NAME` (current database for a dump
 without `USE`, also for `--snapshot`); `--db-map OLD=NEW`
@@ -647,15 +650,37 @@ short-row dumps need far more than the old 3x term allowed
 -- plus up to 2x input capped at 128 MiB for
 per-source needle duplication only when a scoped `leak-ok=`
 is present) refuses before creating anything if below the
-estimate (the refusal names the --disk-budget override; an
-explicit budget below the estimate is not an override --
-only `--snapshot` treats it as a live cap -- so the 12x
-term also raises the smallest explicit budget that starts),
-then
-live temp+spill bytes are observed at checkpoints, large
-appends reserve worst-case bytes before writing, and the run
-refuses past the budget; `peak_observed` is reported. Blood std has no
-free-space query, so preflight is budget vs estimate, not vs
+estimate. The estimate is conservative (a 50k short-row
+shape peaks at ~51% of it, gate17's 1M shape at ~64%), so
+if you know the free space between the actual peak and the
+estimate, state it as a hard cap with the explicit opt-in
+`--disk-budget BYTES --disk-budget-below-estimate`: the
+preflight refusal is waived for that budget, live
+temp+spill bytes are still observed at checkpoints, large
+appends still reserve worst-case bytes before writing, the
+run still refuses past the budget (output untouched,
+temp/spill cleaned), and the disk receipt notes
+`below_estimate_opt_in=used` beside budget/estimate/
+`peak_observed` so the waiver is auditable (`=unused` when
+the budget was at/above the estimate anyway; a live-cap
+refusal under the waiver notes it too). Without the flag
+nothing changes: no budget means the estimate, and an
+explicit budget below it refuses preflight with nothing
+created (only `--snapshot` treats its budget as a live cap
+by default). The flag needs an explicit `--disk-budget`
+(without one there is no cap to accept), refuses
+duplicated, with `--chunk`/`--split` (the in-memory
+diagnostic has no disk budget to enforce, so a stated
+budget there refuses rather than being ignored), and with
+`--snapshot` (redundant, above). It applies to
+`--mask`/`--copy`/`--values` (and `--check`/`--lex-only`
+preflight); it waives nothing else -- leak and every other
+refusal still refuse. Budgeting at exactly a previously
+measured `peak_observed` for the same input/policy is
+enough (gate18 pins peak and peak-1); a different shape
+can peak higher and will refuse closed mid-run, so leave
+margin unless the peak is known for that shape.
+Blood std has no free-space query, so preflight is budget vs estimate, not vs
 actual free space. Measured peak at 20 MiB input is ~5.3x
 input. Memory (isolated child RSS): streaming base
 ~3.8 MiB; distinct/collision leaf maps bounded by the 1 MiB

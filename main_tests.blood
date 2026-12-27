@@ -381,6 +381,19 @@ test "v5 link domain, len, default domain, 0900 norm" {
     assert disk_reserve_ok(90, 10, 100)
     assert !disk_reserve_ok(90, 11, 100)
     assert disk_reserve_ok(90, 1000000, 0)
+    // disk preflight decision (v18): below estimate refuses
+    // without the opt-in, proceeds as hard live cap with
+    // it; at/above estimate never refuses; snapshot never
+    // refuses preflight either way
+    assert disk_preflight_refuses(99, 100, false, false)
+    assert !disk_preflight_refuses(99, 100, false, true)
+    assert !disk_preflight_refuses(100, 100, false, false)
+    assert !disk_preflight_refuses(101, 100, false, false)
+    assert !disk_preflight_refuses(99, 100, true, false)
+    assert !disk_preflight_refuses(99, 100, true, true)
+    assert disk_below_estimate_used(99, 100, true)
+    assert !disk_below_estimate_used(100, 100, true)
+    assert !disk_below_estimate_used(99, 100, false)
     // collision key is exactly the fake text
     assert hex_of(pseudo_key_of("m-0123456789abcdefgh", 20))
         == hex_of(std.bytes.of_str("m-0123456789abcdefgh"))
