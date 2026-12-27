@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""blood-mask v3 gate (Dots seq 719 / Duet seq 721).
+"""blood-mask v3 gate (reviewer seq 719 / reviewer seq 721).
 
-Synthetic data only. Checks: Duet's MariaDB 10.11 server oracle
+Synthetic data only. Checks: reviewer's MariaDB 10.11 server oracle
 (rows 1-7 exact HEX, NO_BACKSLASH_ESCAPES line refused), the
 tested-collation rule with exact-bytes opt-in, whole-column JSON
 masking with NULL/'NULL'/JSON-null/empty distinction, failure
@@ -92,7 +92,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 2
 
-    # ---------- Duet seq 721 server oracle (MariaDB 10.11) ----------
+    # ---------- Reviewer seq 721 server oracle (MariaDB 10.11) ----------
     # Exact fixture from the review; row 1's b literal swallows
     # '),(9,' via the \' escape, which is the point.
     oracle_sql = (
@@ -104,7 +104,7 @@ def main():
         "(_binary 'q;\\n-- z',5,'/* no */'),"
         "(0x00FF27,6,'\\%\\_\\q'),(X'4142',7,'é');\n"
     )
-    # Duet's measured HEX(a)/HEX(b) per id (empty text = b'', NULL=None)
+    # reviewer's measured HEX(a)/HEX(b) per id (empty text = b'', NULL=None)
     expected = {
         1: ("69742773", "7827292C28392C2779"),
         2: ("615C", "625C5C"),
@@ -114,10 +114,10 @@ def main():
         6: ("5C255C5F71", "00FF27"),
         7: ("C3A9", "4142"),
     }
-    src = write("duet-oracle.sql", oracle_sql)
+    src = write("server-oracle.sql", oracle_sql)
     # --values needs a current database; the fixture has none, so
     # prepend USE (does not change literal semantics)
-    src_use = write("duet-oracle-use.sql", "USE `synthetic`;\n" + oracle_sql)
+    src_use = write("server-oracle-use.sql", "USE `synthetic`;\n" + oracle_sql)
     r, rows = values(src_use)
     by_id = {}
     cur = {}
@@ -145,25 +145,25 @@ def main():
             if got_a != ha or got_b != hb:
                 ok = False
                 detail = f"id {idv}: got a={got_a} b={got_b} want a={ha} b={hb}"
-    check("duet oracle: rows 1-7 HEX == MariaDB 10.11 measured", ok,
+    check("server oracle: rows 1-7 HEX == MariaDB 10.11 measured", ok,
           detail or (r.stderr.decode().strip().splitlines() or [""])[-1])
     # NO_BACKSLASH_ESCAPES line: refusing the file is acceptable
     nbs_sql = oracle_sql + (
         "/*!40101 SET SQL_MODE='NO_BACKSLASH_ESCAPES' */;\n"
         "INSERT INTO `o` VALUES (8,'a\\','it''s\\');\n")
-    src_nbs = write("duet-oracle-nbs.sql", "USE `synthetic`;\n" + nbs_sql)
+    src_nbs = write("server-oracle-nbs.sql", "USE `synthetic`;\n" + nbs_sql)
     r, _ = values(src_nbs)
-    check("duet oracle: NO_BACKSLASH_ESCAPES file refused",
+    check("server oracle: NO_BACKSLASH_ESCAPES file refused",
           r.returncode != 0, r.stderr.decode().strip())
-    dst = OUT / "duet-nbs.out.sql"
+    dst = OUT / "server-nbs.out.sql"
     if dst.exists():
         dst.unlink()
     r = run([str(src_nbs), str(dst)])
-    check("duet oracle: NO_BACKSLASH_ESCAPES round-trip refused, no output",
+    check("server oracle: NO_BACKSLASH_ESCAPES round-trip refused, no output",
           r.returncode != 0 and not dst.exists(),
           r.stderr.decode().strip())
 
-    # ---------- collation rule (Duet seq 721 section 2) ----------
+    # ---------- collation rule (reviewer seq 721 section 2) ----------
     def coll_sql(coll, vals):
         rows = ",".join(f"({i},'{v}')" for i, v in enumerate(vals))
         return (f"USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
@@ -215,7 +215,7 @@ def main():
           r.returncode == 0 and len(codes) == 3
           and codes[0] == codes[1] and codes[2] != codes[0],
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
-    # v5 (Duet seq 778, MySQL 8.0.46 measured): 0900_ai_ci is
+    # v5 (reviewer seq 778, MySQL 8.0.46 measured): 0900_ai_ci is
     # lower-case only, trailing spaces kept
     r, dst = mask("coll-0900.sql",
                   coll_sql("utf8mb4_0900_ai_ci", ["a", "A", "a "]),
@@ -249,7 +249,7 @@ def main():
           r.returncode != 0 and not dst.exists(),
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
 
-    # ---------- JSON whole-column (Dots 719 / Duet 721 section 4) ----------
+    # ---------- JSON whole-column (reviewer 719 / reviewer 721 section 4) ----------
     json_sql = """USE `synthetic`;
 CREATE TABLE `j` (`id` int, `doc` json, `note` varchar(50) COLLATE utf8mb4_general_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO `j` VALUES (1,'{"email":"zed@example.test","n":1}','NULL'),(2,'null',''),(3,NULL,'x'),(4,'""','y'),(5,'[1,"two",true]','z');

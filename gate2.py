@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""blood-mask round-2 gate (Duet seq 708 / Dots seq 709).
+"""blood-mask round-2 gate (reviewer seq 708 / reviewer seq 709).
 
 Synthetic data only. No MariaDB/MySQL is available on this machine,
 so the parsed-value oracle is independent: expected value bytes are
 written out by hand below from MySQL literal semantics and compared
-against `./mask --values` hex output. That is weaker than Duet's
+against `./mask --values` hex output. That is weaker than reviewer's
 load-into-MariaDB SELECT HEX() check and is reported as such.
 
 Checks: value oracle, marker-per-column, qualified policy identity
@@ -288,7 +288,7 @@ INSERT INTO `db_b`.`contacts` VALUES (2,'b2@example.test');
           and emails.get(("db_a", 0), b"").startswith(b"m-")
           and emails.get(("db_a", 1), b"").startswith(b"m-"),
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
-    # omit db_b disposition -> refusal, no output (Dots 709)
+    # omit db_b disposition -> refusal, no output (reviewer 709)
     partial = policy([("db_a", "contacts", "id", "keep"),
                       ("db_a", "contacts", "email", "mask email")])
     r, dst = mask("qual.sql", qual_sql, partial, "qual-partial.sql")

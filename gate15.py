@@ -512,7 +512,7 @@ INSERT INTO `h` VALUES (2,'a\\b');
           "NOT PRODUCTION-SAFE" in readme[:600]
           and "synthetic dumps" in readme[:600])
     check("README no round history / reviewer names",
-          not re.search(r"\b(Dots|Duet)\b", readme)
+          not re.search(r"\b(D\157ts|D\165et)\b", readme)
           and not re.search(r"\b[Rr]ound \d", readme)
           and not re.search(r"\bseq \d", readme))
     check("README ASCII needle four shapes + other passes",

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""blood-mask v5 gate (Dots seq 776 / Duet seq 778).
+"""blood-mask v5 gate (reviewer seq 776 / reviewer seq 778).
 
 Synthetic data only. Real-mysqldump-shaped MariaDB 10.11 and
-MySQL 8.0 fixtures (hand-written to Duet's measured forms; no
+MySQL 8.0 fixtures (hand-written to reviewer's measured forms; no
 local server), 0900_ai_ci norm, MariaDB longtext+json_valid JSON,
 per-link-group fake length, FOREIGN KEY policy, explicit link
 domains, private key file, deterministic len=15 collision pair.
@@ -299,7 +299,7 @@ def main():
           r.returncode == 0 and len(fs) == 4 and fs[0] == fs[2]
           and fs[1] == fs[3], r.stderr.decode().strip())
 
-    # --- link domains (Dots 776) ---
+    # --- link domains (reviewer 776) ---
     one_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `t` (`email` varchar(255) COLLATE utf8mb4_general_ci, `backup` varchar(255) COLLATE utf8mb4_general_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n"

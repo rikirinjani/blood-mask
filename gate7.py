@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v7 gate (Dots seq 804 / Duet seq 803).
+"""blood-mask v7 gate (reviewer seq 804 / reviewer seq 803).
 
 Synthetic only. Memory: isolated-RSS 1M phones + phase VmHWM
 (the v6 78.9 MiB was a cumulative/vfork child-RSS artifact).
@@ -12,7 +12,7 @@ null / fixed:VALUE with type + NOT NULL checked, mask on
 date/bigint refuses by name. Collation migration a/A/a-space
 under general_ci vs 0900. key_id 32 hex, key length is not
 entropy. COMMENT on a masked column refuses without
-keep-meta. Small date fixture written for Duet's server load.
+keep-meta. Small date fixture written for reviewer's server load.
 """
 import os
 import pathlib
@@ -109,7 +109,7 @@ def main():
         return 1
     NS = ("--namespace", "synthetic")
 
-    # --- dates/numbers: null + fixed (Duet 803 check 3) ---
+    # --- dates/numbers: null + fixed (reviewer 803 check 3) ---
     date_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `people` (`id` int NOT NULL, "
@@ -137,7 +137,7 @@ def main():
     r, dst = mask("date-v7.sql", date_sql, date_pol,
                   "date-v7.masked.sql", extra=NS)
     out = dst.read_bytes() if dst.exists() else b""
-    # fixture for Duet's server load (synthetic only)
+    # fixture for reviewer's server load (synthetic only)
     (FIX / "date-v7.masked.sql").write_bytes(out)
     check("dates: born DATE NULL->null, hired NOT NULL->fixed, "
           "phone BIGINT->null, NULL stays NULL under fixed",

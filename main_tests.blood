@@ -135,7 +135,7 @@ test "hmac-sha256 known vector" {
         == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
 }
 
-test "hmac-sha256 RFC 4231 vectors (Dots seq 813)" {
+test "hmac-sha256 RFC 4231 vectors (reviewer seq 813)" {
     // case 1: key 20 x 0x0b, data "Hi There"
     let kb: Vec<u8> = []
     for _i in 0..20 { kb.push(11) }
@@ -371,7 +371,7 @@ test "v5 link domain, len, default domain, 0900 norm" {
     let (ok4, _e4, _p4) = parse_policy(std.bytes.of_str(
         "`d`.`t`.`a` mask link=bad.name\n"))
     assert !ok4
-    // 0900: lower-case only, trailing space kept (Duet 778)
+    // 0900: lower-case only, trailing space kept (reviewer 778)
     let (ok5, _e5, n5) = norm_bytes_for(4,
         std.bytes.of_str("AbC  "), "`d`.`t`.`c`")
     assert ok5 && hex_of(n5) == "6162632020"
@@ -415,7 +415,7 @@ test "v6 m-base36 encoding, namespace, key id" {
     }
     assert pseudo_bits(15) == 67 && pseudo_bits(20) == 93
     assert pseudo_safe_1pct(15) == "1.8e9"
-    // class is out of the HMAC prefix (Duet 791)
+    // class is out of the HMAC prefix (reviewer 791)
     assert pseudo_domain("email") == "blood-mask/v6/email/norm-v1"
     // namespace scopes default and explicit domains alike
     let (okp, _ep, pols) = parse_policy(std.bytes.of_str(
@@ -425,7 +425,7 @@ test "v6 m-base36 encoding, namespace, key id" {
     assert pols[0].domain == "ns:6:shop-a:email"
     assert pols[1].domain[0..10].clone() == "ns:6:shop-"
     // key id: stable per key, differs across keys, 32 hex
-    // (128-bit, v7 Dots 804)
+    // (128-bit, v7 reviewer 804)
     assert key_id("synthetic-key-0123456789abcdef0123").len() == 32
     assert key_id("synthetic-key-0123456789abcdef0123")
         == key_id("synthetic-key-0123456789abcdef0123")

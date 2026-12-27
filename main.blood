@@ -190,7 +190,7 @@ namespace mask
 // leak refusals name the source disposition. A value that is
 // an original of several source columns is never scoped-
 // suppressed. HMAC prefix stays blood-mask/v6: fakes join.
-// v10 (Dots seq 849): decoded kept-value leak search. A kept
+// v10 (reviewer seq 849): decoded kept-value leak search. A kept
 // INSERT value whose literal form transforms its bytes (mixed
 // SQL escaping, X'..'/B'..', unsigned 0x../0b..) is decoded with
 // the --values decoder (decode_string_token) and searched, in
@@ -208,7 +208,7 @@ namespace mask
 // require-inside-a-kept-value. Memory stays bounded by the same
 // caps (token, AC 256 KiB per set, adaptive Bloom, uncapped).
 // HMAC prefix stays blood-mask/v6: v6-v10 fakes join.
-// v9 (Duet seq 830 / Dots seq 832, source run by both): leak
+// v9 (reviewer seq 830 / reviewer seq 832, source run by both): leak
 // search stages canonical escaped forms of each whole original
 // (SQL backslash, doubled quotes, JSON, JSON-in-SQL) and the
 // trimmed normalised form for pad-space _ci, so an escaped or
@@ -224,7 +224,7 @@ namespace mask
 // at CREATE TABLE (fakes share the m- prefix); --chunk/--split
 // output is written 0600 like normal mode. HMAC prefix stays
 // blood-mask/v6: v6-v9 fakes join.
-// v8 (Dots seq 813 / Duet seq 814): fixed:/marker refuse at CREATE
+// v8 (reviewer seq 813 / reviewer seq 814): fixed:/marker refuse at CREATE
 // TABLE on any PRIMARY/UNIQUE key column (inline, table-level,
 // composite, serial) naming the key -- one constant for every row
 // cannot load past row 2 (error 1062, even UNIQUE_CHECKS=0);
@@ -234,7 +234,7 @@ namespace mask
 // HMAC-SHA256 checked against RFC 4231 vectors; Blood std.crypto
 // is unaudited upstream, so this is experimental, not production-
 // safe. HMAC prefix stays blood-mask/v6: v6/v7/v8 fakes join.
-// v7 (Dots seq 804 / Duet seq 803): memory measured per phase
+// v7 (reviewer seq 804 / reviewer seq 803): memory measured per phase
 // (the v6 78.9 MiB was a cumulative child-RSS artifact; isolated
 // 1M phones peak ~15 MiB, and the short-needle AC batch rescan
 // was the real quadratic cost -- short needles now dedup, stage
@@ -253,8 +253,8 @@ namespace mask
 // unless the policy says keep-meta. Collation migration is a
 // receipt-compare step: norm classes are printed, migrating
 // collation can merge/split groups, joins are not guaranteed.
-// v6 (Dots seq 788 / Duet seq 791): fake encoding is now
-// v6 (Dots seq 788 / Duet seq 791): fake encoding is now
+// v6 (reviewer seq 788 / reviewer seq 791): fake encoding is now
+// v6 (reviewer seq 788 / reviewer seq 791): fake encoding is now
 // m-<base36> (len=15 carries 67 bits, not 32, so a million
 // distinct phones in varchar(15) finish instead of colliding);
 // the collation class leaves the HMAC message (same normalised
@@ -266,7 +266,7 @@ namespace mask
 // pass (masked defaults/enums still refuse); GTID_PURGED
 // refusal names --set-gtid-purged=OFF. Fake format changed from
 // v5, so v5/v6 pseudonyms do not join.
-// v5 (Dots seq 776 / Duet seq 778): server gate passed on MariaDB
+// v5 (reviewer seq 776 / reviewer seq 778): server gate passed on MariaDB
 // 10.11 + MySQL 8.0.46; ordinary-dump refusals fixed (0900_ai_ci
 // lower-case-only norm, MariaDB longtext+json_valid JSON columns,
 // per-link-group fake length for varchar(15/20) phones, real
@@ -276,7 +276,7 @@ namespace mask
 // across columns/datasets); the HMAC message carries the link
 // domain and normalisation version. Key may come from a
 // private --key-file (0600) instead of the environment.
-// v4 (Dots seq 756 / Duet seq 762): private 0700 work directory +
+// v4 (reviewer seq 756 / reviewer seq 762): private 0700 work directory +
 // 0600 spill/temp files, explicit disk budget (live cap)
 // with estimate and observed-peak reporting, CHECK-constraint and
 // too-short-column refusal at CREATE TABLE time, and fewer copies
@@ -284,7 +284,7 @@ namespace mask
 // (then masked-<24 lowercase hex> = 31 chars, 96 bits; JSON 33;
 // MARKER 6 / JSON 8) so cross-dump joins under one key keep
 // working; columns that cannot hold the fake refuse instead of
-// truncating on load (Duet 762: non-strict load cuts silently).
+// truncating on load (reviewer 762: non-strict load cuts silently).
 // Normal mode is streaming/bounded (see the streaming section near
 // the end): fixed buffers, a token cap, disk spill for distinct /
 // needle / collision records, temp-file output renamed only on
@@ -439,7 +439,7 @@ fn lex(data: [u8], mut kinds: Vec<u64>, mut starts: Vec<u64>,
             kind = T_WORD
             // Prefixed literal: _charset'...', _binary'...', N'..',
             // X'..', B'..'. A charset introducer may have whitespace
-            // before the quote (_binary 'x', Duet seq 721 oracle).
+            // before the quote (_binary 'x', reviewer seq 721 oracle).
             let qi = i
             if data[s] == 95 {
                 while qi < n && is_ws(data[qi]) { qi += 1 }
@@ -688,7 +688,7 @@ fn count_quoted(data: [u8], s: u64, e: u64) -> (bool, u64) {
     (true, count)
 }
 
-// Session SQL_MODE (round 2, Dots seq 709): only the exact forms
+// Session SQL_MODE (round 2, reviewer seq 709): only the exact forms
 // mysqldump emits are accepted -- saving @@SQL_MODE, setting
 // 'NO_AUTO_VALUE_ON_ZERO' (or ''), and restoring @OLD_SQL_MODE. Any
 // other SQL_MODE mention (plain SET, SESSION/GLOBAL, or inside an
@@ -1628,7 +1628,7 @@ fn decode_hex_number(raw: [u8]) -> Vec<u8> {
 }
 
 // Decoded form of one kept INSERT value, for the v10 leak
-// search (Dots seq 849). vkind: 0 string/prefixed literal,
+// search (reviewer seq 849). vkind: 0 string/prefixed literal,
 // 1 number (sign included), other kinds never transform.
 // Returns (status, bytes): 0 = plain, decoded bytes already
 // stand contiguous in the raw output, nothing to spill;
@@ -1719,9 +1719,9 @@ struct Col {
     not_null: bool, unsigned: bool, scale: u64
     // norm: 0 unsupported/unknown, 1 _ci pad-space, 2 _bin raw,
     // 3 _ci nopad (lower-case only), 4 0900_ai_ci (lower-case
-    // only, NO PAD; Duet seq 778 measured on MySQL 8.0.46),
+    // only, NO PAD; reviewer seq 778 measured on MySQL 8.0.46),
     // 5 JSON exact text, 6 policy exact-bytes opt-in (5/6 are
-    // raw like 2 but a different link domain class, Dots 776)
+    // raw like 2 but a different link domain class, reviewer 776)
 }
 struct Tbl { db: str, name: str, alive: bool, rows: u64 }
 struct Pol {
@@ -1742,9 +1742,9 @@ struct Pol {
     // too_short: replaced values the leak search could not
     // search (<4 bytes or a bare SQL keyword), per column
     // exact: user opted into exact-bytes normalisation for this
-    // column (Duet seq 721), bypassing collation folding/refusal
+    // column (reviewer seq 721), bypassing collation folding/refusal
     // check_ok: user accepts that a CHECK constraint naming this
-    // column may reject the fake on load (Duet seq 762); without
+    // column may reject the fake on load (reviewer seq 762); without
     // it such a CHECK refuses at CREATE TABLE time
 }
 struct Ctx {
@@ -1800,14 +1800,14 @@ fn map_db_out(ctx: Ctx, db: str) -> str {
 
 // Policy file: one disposition per line, fully qualified and
 // backtick-quoted so dots/backticks inside identifiers cannot be
-// mis-split (Dots seq 709):
+// mis-split (reviewer seq 709):
 //   `db`.`table`.`column` keep [leak-ok | leak-ok=`db`.`t`.`c` ...]
 //   `db`.`table`.`column` mask [link=DOMAIN] [len=15..31]
 //                               [exact] [check-ok] [keep-meta]
 //   `db`.`table`.`column` marker [check-ok] [keep-meta]
 //   `db`.`table`.`column` null [check-ok] [keep-meta]
 //   `db`.`table`.`column` fixed:VALUE [check-ok] [keep-meta]
-// null/fixed are the date/number dispositions (Duet seq 803):
+// null/fixed are the date/number dispositions (reviewer seq 803):
 // type and NOT NULL are checked against the CREATE TABLE, the
 // fixed value is validated for the column type, NULL stays
 // NULL under fixed, and every replaced original still enters
@@ -1828,10 +1828,10 @@ fn map_db_out(ctx: Ctx, db: str) -> str {
 // under the same key); a bare DOMAIN word is the pre-v5 spelling
 // of link=DOMAIN. With no domain the fully qualified column is
 // its own domain, so unrelated columns/datasets never correlate
-// by accident (Dots seq 776; pre-v5 default was the column name).
-// len= sets the fake length for the whole link group (Duet 778:
+// by accident (reviewer seq 776; pre-v5 default was the column name).
+// len= sets the fake length for the whole link group (reviewer 778:
 // varchar(20) phones cannot hold the default 31-char fake);
-// the fake is m- + (len-2) base36 digits (Duet 791), so len=15
+// the fake is m- + (len-2) base36 digits (reviewer 791), so len=15
 // carries 67 bits and len=31 about 150;
 // every column in one domain must agree on len and, once the
 // schema is known, on normalisation class.
@@ -2052,7 +2052,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
                 len_seen = true
                 fake_len = parse_u64_text(w[4..wb.len()].clone())
                 // m- + 13..29 base36 digits = 67..150 bits
-                // (v6, Duet 791: v5 len=15 was 32 bits and a
+                // (v6, reviewer 791: v5 len=15 was 32 bits and a
                 // normal phone table collided); the exact
                 // collision check still refuses on any collision
                 if fake_len < 15 || fake_len > 31
@@ -2141,7 +2141,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
             domain.push(":")
             domain.push(parts[2].clone())
         }
-        // one link group, one fake length (Duet 778)
+        // one link group, one fake length (reviewer 778)
         for k in 0..pols.len() {
             if pols[k].action == 1 && action == 1
                 && pols[k].domain == domain
@@ -2192,7 +2192,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
     (true, "", pols)
 }
 
-// Scope every link domain to a dataset namespace (Dots seq
+// Scope every link domain to a dataset namespace (reviewer seq
 // 788): without it, the default qualified-column domain
 // correlates unrelated databases that share schema names
 // under the same key. --namespace NAME makes the effective
@@ -2226,7 +2226,7 @@ fn normalised(data: [u8], s: u64, e: u64) -> str {
 // SET allowlist for values/mask mode: only the session forms
 // mysqldump's header/footer emit. Anything else (SESSION/GLOBAL
 // variables, NAMES gbk, arbitrary assignments) refuses, because
-// session state changes how later literals are read (Dots 709).
+// session state changes how later literals are read (reviewer 709).
 fn set_allowed(norm: str) -> bool {
     // norm is normalised "SET..." text; split assignments on commas
     // (allowed literals contain no commas)
@@ -2259,7 +2259,7 @@ fn set_allowed(norm: str) -> bool {
         "NAMESUTF8MB4COLLATEUTF8MB4_GENERAL_CI",
         "NAMESUTF8MB4COLLATEUTF8MB4_BIN",
         "NAMESUTF8COLLATEUTF8_GENERAL_CI", "NAMESUTF8COLLATEUTF8_BIN",
-        // real mysqldump table prologue/epilogue (Duet seq 778):
+        // real mysqldump table prologue/epilogue (reviewer seq 778):
         // saved client charset around each CREATE TABLE; these set
         // the charset DDL is read in, never literal lexing
         "@SAVED_CS_CLIENT=@@CHARACTER_SET_CLIENT",
@@ -2309,7 +2309,7 @@ fn cond_inner_norm(data: [u8], s: u64, e: u64) -> str {
 
 // A conditional comment is allowed in values/mask mode only as an
 // allowlisted SET or ALTER TABLE ... DISABLE/ENABLE KEYS. Views,
-// routines, DEFINER fragments and bare literals refuse (Duet 708:
+// routines, DEFINER fragments and bare literals refuse (reviewer 708:
 // originals sit in view conditions and routine bodies).
 fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
     if is_allowed_maria_cond(data, s, e) { return true }
@@ -2811,7 +2811,7 @@ fn lower_str(s: str) -> str {
 }
 
 // Character sets whose bytes cannot hide a 0x5c trail byte that
-// would change escape parsing on the server (Duet 708: big5/gbk/
+// would change escape parsing on the server (reviewer 708: big5/gbk/
 // sjis refuse). utf8 is MySQL's utf8mb3 alias.
 fn charset_ok(cs: str) -> bool {
     cs == "utf8mb4" || cs == "utf8" || cs == "ascii" || cs == "binary"
@@ -2819,7 +2819,7 @@ fn charset_ok(cs: str) -> bool {
 
 // Normalisation class for a collation, or 0 = unsupported (refuse
 // to mask under it rather than approximate). Short tested list
-// (Duet seq 721, MariaDB 10.11 measured over 1-2 char printable
+// (reviewer seq 721, MariaDB 10.11 measured over 1-2 char printable
 // ASCII strings): class 1 = PAD SPACE _ci (lower-case + strip
 // trailing spaces): general_ci, unicode_ci, unicode_520_ci,
 // uca1400_ai_ci. Class 3 = general_nopad_ci (lower-case only, no
@@ -2829,7 +2829,7 @@ fn charset_ok(cs: str) -> bool {
 // Classes 1/3 additionally require printable ASCII values
 // (0x20..0x7e): outside ASCII the server folds accents etc. in
 // ways we never model, and control characters are ignored by
-// some of these collations (Duet measured), so both refuse.
+// some of these collations (reviewer measured), so both refuse.
 fn coll_norm(coll: str) -> u64 {
     if coll == "utf8mb4_general_ci" || coll == "utf8_general_ci"
         || coll == "utf8mb4_unicode_ci" || coll == "utf8_unicode_ci"
@@ -2845,7 +2845,7 @@ fn coll_norm(coll: str) -> u64 {
     }
     if coll == "utf8mb4_0900_ai_ci" {
         // MySQL 8 default, NO PAD: lower-case only, trailing
-        // spaces kept. Duet seq 778 measured exactly this rule
+        // spaces kept. Reviewer seq 778 measured exactly this rule
         // on MySQL 8.0.46 (14,091 = 14,091 groups over 36,120
         // printable-ASCII strings; lower+strip was wrong).
         // Printable ASCII only, like classes 1/3: accents and
@@ -3030,7 +3030,7 @@ fn is_constraint_word(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 
 // Exactly CHECK (json_valid(`col`)) for the segment's own column:
 // MariaDB has no JSON type in a dump, it writes longtext with
-// this CHECK (Duet seq 778). That exact form means "this is a
+// this CHECK (reviewer seq 778). That exact form means "this is a
 // JSON column": mask with the quoted fake, and do not refuse it
 // under the general CHECK-on-masked-column rule. Any other
 // CHECK expression still refuses without check-ok.
@@ -3206,7 +3206,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // JSON columns carry utf8mb4_bin semantics in MySQL/MariaDB;
         // whole-column masking normalises on exact JSON text bytes.
         // Class 5 (not _bin 2) so a JSON column and a _bin text
-        // column cannot share a link domain by accident (Dots 776)
+        // column cannot share a link domain by accident (reviewer 776)
         norm = 5
         if seg_coll != "" && coll_norm(seg_coll.clone()) != 2 {
             // explicit non-binary collation on a JSON column;
@@ -3229,7 +3229,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (true, 0, "")
 }
 
-// PRIMARY/UNIQUE key columns of one CREATE TABLE (Duet seq 814):
+// PRIMARY/UNIQUE key columns of one CREATE TABLE (reviewer seq 814):
 // parallel (column, key label) lists. Covers inline PRIMARY KEY /
 // UNIQUE [KEY|INDEX] [name], serial (implicit UNIQUE), and table
 // segments [CONSTRAINT name] PRIMARY KEY (cols) / UNIQUE [KEY|INDEX]
@@ -3244,7 +3244,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // n = UNIQUE (col(n)), 18446744073709551615 = functional-index
 // expression naming the column. A masked fake shares the m-
 // prefix, so a prefix shorter than the fake can collide on
-// load (40 fakes, 25 distinct 3-char prefixes, Dots seq 832)
+// load (40 fakes, 25 distinct 3-char prefixes, reviewer seq 832)
 // even though full fakes are distinct; analyze_create_table
 // refuses mask there. Composite included: the other columns
 // varying is not modelled.
@@ -4802,9 +4802,9 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                         ends: Vec<u64>, a: u64, b: u64, mut ctx: Ctx)
         -> (bool, u64, str) {
     // Conditional fragments refuse. Body literals (DEFAULT/ENUM/
-    // COMMENT/partition values) refuse in mask mode (Duet 708),
+    // COMMENT/partition values) refuse in mask mode (reviewer 708),
     // checked at the end so a CHECK constraint is named first
-    // (Duet 762) and an approved CHECK may keep its pattern
+    // (reviewer 762) and an approved CHECK may keep its pattern
     // literals (the leak search still catches a literal that is
     // itself a masked original).
     for t in a..b {
@@ -4972,7 +4972,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             if foundp { ctx.pols[pi].seen = true }
         }
         // fixed:/marker on a PRIMARY/UNIQUE key column refuse
-        // here, naming the key (Duet seq 814): one constant for
+        // here, naming the key (reviewer seq 814): one constant for
         // every non-NULL row fails the load at row 2 (1062) even
         // with UNIQUE_CHECKS=0, so reporting success would hand
         // back an unloadable file. Composite keys refuse too --
@@ -4985,7 +4985,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // Fake must fit the declared column, decided now, not at
         // the first non-NULL row: a too-long fake is cut silently
         // on non-strict load and distinct fakes can merge after
-        // the cut (Duet 762). Alphabet is lowercase base36, so _ci
+        // the cut (reviewer 762). Alphabet is lowercase base36, so _ci
         // uniqueness/folding cannot merge distinct fakes either.
         for ci in 0..cols.len() {
             let cidx = cols[ci]
@@ -5051,7 +5051,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     }
                 }
             }
-            // null / fixed: (Duet seq 803): type + NOT NULL
+            // null / fixed: (reviewer seq 803): type + NOT NULL
             // checked here, before any row is read
             if ctx.pols[pi].action == 3 {
                 if ctx.cols[cidx].not_null {
@@ -5118,7 +5118,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // CHECK constraints naming a masked/marker column refuse
         // by name unless that column's policy says check-ok: the
         // fake (masked-<hex>) will usually fail a format CHECK on
-        // load (Duet 762, error 4025), and we do not model CHECK
+        // load (reviewer 762, error 4025), and we do not model CHECK
         // expressions. A CHECK over keep columns only passes.
         for si in 0..seg_starts.len() {
             let sa = seg_starts[si]
@@ -5157,7 +5157,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                         data, kinds, starts, ends, t, check_end,
                         seg_col.clone()) {
                     // MariaDB JSON column: quoted fake passes
-                    // json_valid by construction (Duet 778)
+                    // json_valid by construction (reviewer 778)
                     approved_check.push(t)
                     approved_check.push(check_end)
                     t = check_end
@@ -5203,7 +5203,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         }
     }
     let fk_start = ctx.fk_child_db.len()
-    // FOREIGN KEY pairs (Duet seq 778): the header turns
+    // FOREIGN KEY pairs (reviewer seq 778): the header turns
     // FOREIGN_KEY_CHECKS off, so a masked child whose parent is
     // kept (or masked in another domain) loads silently with
     // orphans. Record every pair; validate_fks at end of dump
@@ -5309,8 +5309,8 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             }
         }
     }
-    // Body literals in mask mode (Duet seq 791 kept-table
-    // gate; Dots seq 804 metadata): a literal in a KEEP
+    // Body literals in mask mode (reviewer seq 791 kept-table
+    // gate; reviewer seq 804 metadata): a literal in a KEEP
     // column's segment passes (enum/set members, DEFAULT,
     // COMMENT of a kept column -- refusing those refuses most
     // real schemas); literals inside an approved CHECK pass.
@@ -5424,7 +5424,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (true, 0, "")
 }
 
-// End-of-dump FOREIGN KEY policy check (Duet seq 778). Both
+// End-of-dump FOREIGN KEY policy check (reviewer seq 778). Both
 // sides kept, or both masked in the same link domain (same len
 // is enforced per domain), else refuse naming the pair: with
 // FOREIGN_KEY_CHECKS=0 in the header the load would not notice
@@ -5575,7 +5575,7 @@ fn trimmed_needle(orig: [u8]) -> Vec<u8> {
     out
 }
 
-// Canonical escaped forms of a whole original (v9, Duet seq
+// Canonical escaped forms of a whole original (v9, reviewer seq
 // 830 point 1): the raw decoded bytes are NOT a substring of
 // the SQL-escaped copy a kept column/comment carries when the
 // value contains ' " \ newline NUL etc ('Bob O\'Example',
@@ -5838,7 +5838,7 @@ fn has_scoped_leak_ok(pols: Vec<Pol>) -> bool {
     false
 }
 
-// Collation normalisation of decoded value bytes (Duet seq 721).
+// Collation normalisation of decoded value bytes (reviewer seq 721).
 // Class 1: printable ASCII only, lower-case, strip trailing spaces.
 // Class 3: printable ASCII only, lower-case only (nopad).
 // Class 2: raw bytes. Returns (ok, error, norm_bytes); the error
@@ -5900,7 +5900,7 @@ fn norm_is_identity(norm_class: u64, bytes: [u8]) -> bool {
 }
 
 // HMAC message prefix: link domain + normalisation version.
-// The collation class is NOT in the message (Duet seq 791):
+// The collation class is NOT in the message (reviewer seq 791):
 // alice@example.test normalised under general_ci and under
 // 0900_ai_ci is the same bytes and must get one fake, or a
 // database moving collations silently breaks every join.
@@ -5924,7 +5924,7 @@ fn pseudo_domain(domain: str) -> str {
     d
 }
 
-// Fake encoding (Duet seq 791 / Dots seq 788): m- plus
+// Fake encoding (reviewer seq 791 / reviewer seq 788): m- plus
 // (fake_len-2) lowercase base36 digits of the HMAC digest
 // modulo 36^(fake_len-2). len=15 -> 13 digits, 67 bits
 // (1e6 distinct: expected collision pairs ~3e-9, vs 32 bits
@@ -5964,7 +5964,7 @@ fn pseudo_bits(fake_len: u64) -> u64 {
 
 // "Safe up to about N distinct values" at 1% collision risk:
 // N ~ 0.1414 * 2^(bits/2). Printed per group in the receipt
-// (Duet seq 791) so a short fake is a stated bound, not a
+// (reviewer seq 791) so a short fake is a stated bound, not a
 // surprise refusal after all the work.
 fn pseudo_safe_1pct(fake_len: u64) -> str {
     let table: Vec<str> = [
@@ -5977,7 +5977,7 @@ fn pseudo_safe_1pct(fake_len: u64) -> str {
 }
 
 // Key fingerprint for the receipt: first 32 hex (128 bits) of
-// HMAC(key, fixed text) (Dots seq 804: 8 hex was a 32-bit id
+// HMAC(key, fixed text) (reviewer seq 804: 8 hex was a 32-bit id
 // two different keys could plausibly share). Two dumps sharing
 // a key id share a key, so their rows can be matched by anyone
 // holding both; one key per recipient. Never the key itself.
@@ -6583,7 +6583,7 @@ fn is_text_type(typ: str) -> bool {
 }
 
 // Date/time and numeric column families: the null/fixed
-// dispositions (Duet seq 803). mask on these refuses by name
+// dispositions (reviewer seq 803). mask on these refuses by name
 // suggesting null/fixed; fixed:VALUE is validated per type.
 fn is_date_type(typ: str) -> bool {
     typ == "date" || typ == "datetime" || typ == "timestamp"
@@ -7174,7 +7174,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let typ = ctx.cols[cidx].typ.clone()
     if ctx.pols[pi].action == 2 && is_numeric_type(typ.clone()) {
         // marker on a numeric column replaces with 0 (marker test
-        // must be able to cover every column, Duet 708 check 2)
+        // must be able to cover every column, reviewer 708 check 2)
         if kinds[vt] != T_NUMBER
             && !sym_is(data, kinds, starts, vt, 43)
             && !sym_is(data, kinds, starts, vt, 45)
@@ -7819,7 +7819,7 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if has_cond {
         // GTID_PURGED set carries a /*!80000 '+'*/ fragment;
         // name the way out instead of the generic refusal
-        // (Duet seq 791). Values mode may pass it.
+        // (reviewer seq 791). Values mode may pass it.
         let norm = normalised(data, starts[first], ends[b - 1])
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
                           "GTID_PURGED") {
@@ -7929,7 +7929,7 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             return (true, 0, "")
         }
         // GTID_PURGED is diagnostic-only: values may pass it, mask
-        // refuses (Duet seq 791: mysqldump writes SQL_LOG_BIN
+        // refuses (reviewer seq 791: mysqldump writes SQL_LOG_BIN
         // only together with GTID_PURGED, and an ordinary user
         // cannot load it, error 1227; name the way out)
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
@@ -8524,11 +8524,11 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
     (true, "")
 }
 
-// Policy summary: counts only, never original values (Dots 709).
+// Policy summary: counts only, never original values (reviewer 709).
 fn policy_summary(ctx: Ctx) -> str {
-    // summary: counts only, never original values (Dots 709);
+    // summary: counts only, never original values (reviewer 709);
     // key id + group config so cross-dump mismatches are
-    // visible, never the key (Duet seq 791 / Dots seq 788)
+    // visible, never the key (reviewer seq 791 / reviewer seq 788)
     let summary = ""
     if ctx.key != "" {
         summary.push("key_id=")
@@ -8585,7 +8585,7 @@ fn policy_summary(ctx: Ctx) -> str {
         }
         if ctx.pols[pi].action == 3 {
             // FK child null removes the relationship, it does
-            // not preserve it (Dots seq 813): say so per column
+            // not preserve it (reviewer seq 813): say so per column
             for fi in 0..ctx.fk_child_db.len() {
                 if ctx.fk_child_db[fi] == ctx.pols[pi].db
                     && ctx.fk_child_tbl[fi] == ctx.pols[pi].table
@@ -8830,7 +8830,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
             return (false, 0, leak_msg2, stats, [], "")
         }
     }
-    // final whole-file leak search, case-insensitive (Duet 708;
+    // final whole-file leak search, case-insensitive (reviewer 708;
     // v7 span/boundary/attribution rules in leak_check_memory):
     // a masked original surviving in a comment, a kept column or
     // anywhere else refuses the whole run (hit=value: only a
@@ -8964,7 +8964,7 @@ fn lex_one(d: [u8], i: u64, eof: bool) -> (u64, u64, u64, str) {
         }
         if j == n && !eof { return (1, 0, 0, "") }
         // charset introducer may have whitespace before the quote
-        // (_binary 'x', Duet seq 721 oracle)
+        // (_binary 'x', reviewer seq 721 oracle)
         let qi = j
         if d[i] == 95 {
             while qi < n && is_ws(d[qi]) { qi += 1 }
@@ -9575,7 +9575,7 @@ fn span_suppresses(pipe: Pipe, pos: u64, len: u64, pi: u64,
 // verified by stat; false (and the file removed) if it exists,
 // cannot be created, or the mode cannot be set/verified. Spill
 // records hold masked originals, as sensitive as the dump
-// (Dots 756), so a platform that cannot honour 0600 refuses.
+// (reviewer 756), so a platform that cannot honour 0600 refuses.
 fn create_exclusive(path: str) -> bool needs { std.sys.Fs } {
     let fd = try { std.sys.Fs.open(path.clone(),
                                    std.sys.OpenHow.CreateNew)? }
@@ -9848,7 +9848,7 @@ fn leak_fail(mut pipe: Pipe, pi: u64, count: u64,
     pipe_fail(mut pipe, 0, msg)
 }
 
-// Phase high-water RSS for the memory breakdown (Dots seq
+// Phase high-water RSS for the memory breakdown (reviewer seq
 // 804): BLOOD_MASK_DEBUG_RSS=1 prints VmHWM at each stage
 // boundary to stderr. Linux /proc; silently absent elsewhere.
 fn debug_rss(pipe: Pipe, phase: str) needs { std.sys.Fs, std.sys.Stdio } {
@@ -9913,7 +9913,7 @@ fn disk_observe(mut pipe: Pipe, live: u64) -> bool {
     true
 }
 
-// Reserve-before-write (Dots seq 776): a single large literal /
+// Reserve-before-write (reviewer seq 776): a single large literal /
 // spill append must not jump past the budget between checkpoints.
 // live is the caller's current temp+spill estimate, extra the
 // worst-case bytes about to be appended (record + output + span);
@@ -9990,7 +9990,7 @@ fn disk_observe_files(mut pipe: Pipe, temp_path: str) -> bool
 // old name appended the seed to the parent path at every
 // recursive split, so depth ~6 passed 255 bytes and normal
 // data failed ENAMETOOLONG depending on pid/nonce length
-// (Duet seq 830 point 4). The base argument is ignored now;
+// (reviewer seq 830 point 4). The base argument is ignored now;
 // every spill file lives in the work dir by construction.
 fn pipe_unique_path(mut pipe: Pipe, _base: str) -> str {
     pipe.counter += 1
@@ -10223,7 +10223,7 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
     true
 }
 
-// Adaptive Bloom size (Dots seq 804): ~10 bits per needle at
+// Adaptive Bloom size (reviewer seq 804): ~10 bits per needle at
 // the worst-case count the spill file could hold (min record
 // 22 bytes), floored at 64 KiB, capped at 16 MiB per filter
 // (v14; v13 grew uncapped with the needle file, ~1/17 of the
@@ -12329,7 +12329,7 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     }
     let typ = plan.typ.clone()
     if plan.action == 3 || plan.action == 4 {
-        // null / fixed:VALUE (Duet seq 803)
+        // null / fixed:VALUE (reviewer seq 803)
         if vkind == 5 {
             return pipe_fail(mut pipe, vpos,
                 "DEFAULT value in null/fixed column (closed)")
@@ -14494,7 +14494,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         "error: both --key-file and BLOOD_MASK_KEY set (closed)")
                     return 2
                 }
-                // private key file (Dots seq 776): regular file,
+                // private key file (reviewer seq 776): regular file,
                 // owner-only permissions, contents never logged
                 let st = try { std.sys.Fs.stat(key_file.clone())? }
                          catch { std.sys.IoError { .. } => {
@@ -14547,8 +14547,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if key.len() < 32 {
                 // weak key: one known value lets an attacker
                 // guess it, then try every phone number
-                // (Duet seq 791). 32 bytes is a length floor,
-                // not entropy (Dots seq 804).
+                // (reviewer seq 791). 32 bytes is a length floor,
+                // not entropy (reviewer seq 804).
                 std.sys.Stdio.eprintln(
                     "error: mask key under 32 bytes (closed; use 32+ random bytes, e.g. openssl rand -hex 32 -- length is not entropy, one key per recipient)")
                 return 2

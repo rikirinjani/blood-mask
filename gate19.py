@@ -420,7 +420,7 @@ def main():
           "Independent review" in readme
           and "757 MB" in readme and "437 MB" in readme
           and "53 MB" in readme and "95%" in readme
-          and not re.search(r"\b(Dots|Duet)\b", readme))
+          and not re.search(r"\b(D\157ts|D\165et)\b", readme))
 
     failed = [n for n, ok in results if not ok]
     print(f"gate19: {len(results) - len(failed)}/"

@@ -110,7 +110,7 @@ path-string equality only. Whole file in memory (no streaming).
 
 ## Round 2 — values oracle, qualified policy, one-column masking (2026-12-27)
 
-Per Duet seq 708 / Dots seq 709. Local only, nothing published,
+Per reviewer seq 708 / reviewer seq 709. Local only, nothing published,
 nothing posted to the room by this round. Synthetic data only.
 `main.blood` 979 -> 2,933 lines, `main_tests.blood` 78 -> 221,
 new `gate2.py` 430, binary `mask` 389,696 B. `blood check` ok,
@@ -179,13 +179,13 @@ needless-clone advice in the new code; v1 was 0 — not cleaned up).
 ### Failed / untested / not taken
 
 - **No MariaDB/MySQL oracle**: none of mariadb/mysql/docker/
-  podman exists on this machine, so Duet's load-into-server
+  podman exists on this machine, so reviewer's load-into-server
   `SELECT HEX()` comparison and a real server join are untested.
   Expected bytes are hand-written; `\%`/`\_`, B'..' padding,
   `_bin` trailing-space and PAD SPACE assumptions follow MySQL
   documentation memory, not a server run.
 - **Not bounded-memory streaming**: input/tokens/needles/trie all
-  in memory (~130 MiB RSS on a 2 MB input). Duet's 1 GB under
+  in memory (~130 MiB RSS on a 2 MB input). reviewer's 1 GB under
   50 MB and single 16 MB value gates are not met.
 - Accent folding under `_ci` refuses (non-ASCII) rather than
   modelling it; `utf8mb4_0900_ai_ci` refuses (NO PAD).
@@ -200,7 +200,7 @@ needless-clone advice in the new code; v1 was 0 — not cleaned up).
 
 ## Round 3 — streaming bounded memory, server oracle, collation rule (2026-12-27)
 
-Per Dots seq 719 / Duet seq 721; judgement: take both. Local only,
+Per reviewer seq 719 / reviewer seq 721; judgement: take both. Local only,
 nothing published, synthetic data only. `main.blood` 2,933 ->
 6,250 lines, `main_tests.blood` 221 -> 307, new `gate3.py` 422,
 new `stress.py` 186, binary `mask` 567 KiB. `blood check` ok,
@@ -216,7 +216,7 @@ advice, not cleaned).
   fits, 18 MiB refuses), one buffered non-INSERT statement
   8 MiB / 200k tokens. `--chunk`/`--split` keep the v2 in-memory
   pipeline as a split-invariance diagnostic only; `--lex-only`
-  is Duet's lexer-alone probe.
+  is reviewer's lexer-alone probe.
 - **Disk spill for set-shaped state**: distinct counts, masked
   originals (needles) and pseudonym-collision records spill to
   temp files beside the output, partitioned recursively above
@@ -231,11 +231,11 @@ advice, not cleaned).
   Oversized token, EOF mid-INSERT, malformed mid-INSERT and a
   simulated disk-write failure (RLIMIT_FSIZE) each leave a
   pre-existing destination byte-identical, no temp/spill left.
-- **Duet MariaDB oracle (seq 721)**: rows 1-7 HEX exact in
+- **Reviewer MariaDB oracle (seq 721)**: rows 1-7 HEX exact in
   gate3 (incl. `\%`/`\_` keeping the backslash, `\q` dropping
   it, row-1 `\'` swallow, `_binary`/`0x`/`X''`, empty vs NULL);
-  the `NO_BACKSLASH_ESCAPES` file refuses, as Duet allowed.
-- **Collation rule (Duet measured)**: printable ASCII only;
+  the `NO_BACKSLASH_ESCAPES` file refuses, as reviewer allowed.
+- **Collation rule (reviewer measured)**: printable ASCII only;
   tested PAD SPACE `_ci` (general/unicode/unicode_520/
   uca1400_ai) lower-case + strip trailing spaces ('a'/'A'/'a '
   one pseudonym, 'a\t' refuses naming the column);
@@ -243,7 +243,7 @@ advice, not cleaned).
   raw. 0900_ai_ci and non-ASCII under `_ci` refuse unless the
   policy adds `exact` (exact-bytes opt-in; café != cafe, never
   accent-folded). Same domain mixing collation classes refuses.
-- **JSON/NULL (Dots)**: whole-column JSON masking only, original
+- **JSON/NULL (reviewer)**: whole-column JSON masking only, original
   must validate as JSON, fake is a valid JSON string
   (`"masked-..."` / `"MARKER"` marker) so MariaDB json_valid
   still passes; SQL NULL stays NULL, JSON `null`, `''` and
@@ -275,7 +275,7 @@ size      rows        mask wall   peak RSS   distinct/samples/leftovers
 ```
 
 Lex/check/values at 2 and 20 MiB: peak RSS 11.0-11.5 MiB (flat,
-Duet's lexer-alone probe). **1 GiB extended INSERT under the
+reviewer's lexer-alone probe). **1 GiB extended INSERT under the
 50 MiB gate: met (36.1 MiB).** First tuning attempt measured
 83.5 MiB / 583s at 1000 MiB; shrinking spill leaves (8->1 MiB),
 the AC needle cap (1 MiB->256 KiB), Bloom (16->12 MiB) and
@@ -291,7 +291,7 @@ peak RSS **98.3 MiB** (several copies of the literal; over the
 - 16 MiB literal mask RSS 98.3 MiB: bounded by token cap, not
   flat; reducing literal copies is future work if reviewers want
   it under 50 MiB too.
-- No local MariaDB/MySQL: oracle is Duet's measured MariaDB
+- No local MariaDB/MySQL: oracle is reviewer's measured MariaDB
   10.11 rows, not a local load; MySQL 8 (0900) untested and
   refused without `exact`. Masked-JSON load under json_valid is
   reasoned + JSON-validated locally, not server-loaded.
@@ -303,9 +303,9 @@ peak RSS **98.3 MiB** (several copies of the literal; over the
 
 ## Round 4 — spill privacy, disk budget, CHECK/short-column refusal, literal copies (2026-12-27)
 
-Per Dots seq 756 / Duet seq 762; judgement: take both, with two
+Per reviewer seq 756 / reviewer seq 762; judgement: take both, with two
 bounds stated below (no free-space API in Blood std; fake format
-kept for cross-dump join compatibility instead of Duet's shorter
+kept for cross-dump join compatibility instead of reviewer's shorter
 base36). Local only, nothing published, synthetic data only.
 `main.blood` 6,250 -> 6,873 lines, `main_tests.blood` 307 -> 333,
 new `gate4.py` 402, binary `mask` 627,712 B. `blood check` ok,
@@ -314,7 +314,7 @@ advice, not cleaned; v3 was 132).
 
 ### What was built
 
-- **Spill privacy (Dots)**: all temp/spill state now lives in a
+- **Spill privacy (reviewer)**: all temp/spill state now lives in a
   private per-run work directory beside the destination (cwd for
   `--values`): `<out>.blood-mask-<pid>-<nonce>.work`, created
   exclusively with mode 0700, inherited setgid cleared, mode
@@ -327,7 +327,7 @@ advice, not cleaned; v3 was 132).
   (never auto-deleted by a later run, no secure-erasure claim).
   `--chunk`/`--split` diagnostic remains in-memory with no spill
   privacy/budget and is documented not for real dumps.
-- **Disk budget/preflight/cleanup (Dots)**: `--disk-budget BYTES`,
+- **Disk budget/preflight/cleanup (reviewer)**: `--disk-budget BYTES`,
   default = preflight estimate (mask 8x input + 8 MiB, values
   4x + 1 MiB, round-trip 1x + 1 MiB). Budget below estimate
   refuses before creating anything. Live temp+spill bytes are
@@ -341,7 +341,7 @@ advice, not cleaned; v3 was 132).
   query, so preflight is budget vs estimate, not vs actual free
   space; a genuinely full disk is covered only by the
   RLIMIT_FSIZE write-failure gate (destination untouched).
-- **Literal cap/streaming (Dots)**: token cap unchanged (17 MiB;
+- **Literal cap/streaming (reviewer)**: token cap unchanged (17 MiB;
   16 MiB literal fits, 18 MiB refuses). Copies removed: token
   handled as a reader-window slice, plain literal decoded as its
   inner slice, identity normalisation hashes/spills the original
@@ -353,7 +353,7 @@ advice, not cleaned; v3 was 132).
   (under the 50 MiB gate), wall ~0.8s; round-trip 18.7 MiB.
   Normal rows also faster: 20 MiB mask wall 9.5s (v3) -> 2.53s,
   RSS 11.2 MiB; 2 MiB mask 0.23s / 11.2 MiB.
-- **CHECK refuse (Duet)**: a CHECK constraint (column- or
+- **CHECK refuse (reviewer)**: a CHECK constraint (column- or
   table-level) naming a masked/marker column refuses at CREATE
   TABLE time, naming the column, unless its policy adds
   `check-ok` (`mask [domain] [exact] [check-ok]`, marker too;
@@ -363,7 +363,7 @@ advice, not cleaned; v3 was 132).
   expressions are not modelled. Enum/set still refuse (body
   literals / non-text mask), so an enum column cannot be masked
   or kept in mask mode.
-- **Fake length/alphabet (Duet)**: alphabet stated and kept:
+- **Fake length/alphabet (reviewer)**: alphabet stated and kept:
   `masked-<24 lowercase hex>` = 31 chars, 96 bits (JSON 33,
   MARKER 6/8). At 1M distinct, expected colliding pairs
   ~5e11/2^96, negligible; lowercase means `_ci` folding/padding
@@ -371,18 +371,18 @@ advice, not cleaned; v3 was 132).
   still refuses on any pseudonym collision. A char/varchar
   column shorter than the fake now refuses at CREATE time even
   if all rows are NULL (declared vs needed named), instead of
-  truncating silently on non-strict load. Trade-off vs Duet's
+  truncating silently on non-strict load. Trade-off vs reviewer's
   base36 suggestion: varchar(20) phone columns must widen or
   keep; changing the fake would break joins against dumps
   masked by v2/v3 under the same key.
-- **Strict-mode oracle dump (Duet)**: `fixtures4/strict-oracle.sql`
+- **Strict-mode oracle dump (reviewer)**: `fixtures4/strict-oracle.sql`
   + policy -> `fixtures4/strict-oracle.masked.sql` (1,581 B,
   synthetic only): accounts/orders, ci email join with case +
   trailing-space variant (shared fake), UNIQUE email/code,
   varchar(31) phone/code exact fit, date/status keep, JSON
   masked (object / JSON null / SQL NULL / plain string), note
   NULL vs '' vs 'NULL', CHECK over keep column, mysqldump
-  SQL_MODE header. Posted to the room for Duet to load as-is
+  SQL_MODE header. Posted to the room for reviewer to load as-is
   (0 warnings) and with STRICT_TRANS_TABLES added (0 errors),
   then HEX/distinct comparison. Local distinct: email domain 4,
   19 fakes / 16 distinct.
@@ -410,7 +410,7 @@ advice, not cleaned; v3 was 132).
 ### Failed / untested / not taken
 
 - No local MariaDB/MySQL: strict/warning/HEX/distinct server
-  checks await Duet's load of the posted synthetic dump;
+  checks await reviewer's load of the posted synthetic dump;
   MySQL 8 (0900) still refused without `exact`.
 - Preflight cannot see actual free space (no Blood std API);
   budget-vs-estimate + checkpoint enforcement only. Peak
@@ -433,13 +433,13 @@ advice, not cleaned; v3 was 132).
 
 ## Round 5 — ordinary dumps, link domains, FK (2026-12-27)
 
-Per Dots seq 776 / Duet seq 778; judgement: take both, with one
+Per reviewer seq 776 / reviewer seq 778; judgement: take both, with one
 bound — no-domain mask defaults to the fully qualified column as
 its own domain (not the column name, not random per run), so
 unrelated columns never correlate, while the same qualified
 column under the same key stays stable across dumps by design;
 the receipt prints the domain so the choice is visible.
-Duet's server gate for v4 passed on MariaDB 10.11.14 and MySQL
+reviewer's server gate for v4 passed on MariaDB 10.11.14 and MySQL
 8.0.46 (0 errors/warnings, HEX/distinct exact). Local only,
 nothing published, synthetic data only. `main.blood` 6,873 ->
 7,563 lines, `main_tests.blood` 333 -> 368, new `gate5.py` 479,
@@ -448,20 +448,20 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
 
 ### What was built
 
-- **0900_ai_ci (Duet 2a)**: norm class 4, lower-case only,
+- **0900_ai_ci (reviewer 2a)**: norm class 4, lower-case only,
   trailing spaces kept, printable ASCII only (non-ASCII/control
-  refuse naming the column), per Duet's MySQL 8.0.46 measurement
+  refuse naming the column), per reviewer's MySQL 8.0.46 measurement
   (14,091 = 14,091 groups; lower+strip wrong). Table and
   database default collations inherit to columns declaring
   none. Linked columns with differing norm classes refuse —
   including JSON (class 5) vs `_bin` (2) and exact (6) vs `_bin`.
-- **MariaDB JSON (Duet 2b)**: exactly
+- **MariaDB JSON (reviewer 2b)**: exactly
   `CHECK (json_valid(`same column`))` on a text column reads as
   JSON: quoted fake, exempt from the CHECK refusal. Any other
   CHECK (including json_valid of another column, or an extra
   CHECK beside it) still refuses without check-ok. An inherited
   table collation no longer poisons a native JSON column.
-- **Fake length per link group (Duet 2c)**: `mask link=DOMAIN
+- **Fake length per link group (reviewer 2c)**: `mask link=DOMAIN
   len=15..31` (32..96 bits, default 31). One domain, one len
   (policy-parse and schema-time checks). The collision key is
   exactly the truncated fake hex (odd nibble masked), so a
@@ -469,7 +469,7 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
   `fake_len=` and `bits=`. Deterministic injection: at len=15
   under the gate key/domain, user1760@ and user56420@ both map
   to masked-df9a5497; gate5 requires refusal, sentinel intact.
-- **Real mysqldump forms (Duet 3)**: MariaDB sandbox first line,
+- **Real mysqldump forms (reviewer 3)**: MariaDB sandbox first line,
   `SET NAMES`, TIME_ZONE, UNIQUE/FOREIGN_KEY_CHECKS, SQL_NOTES,
   DROP TABLE, LOCK TABLES, ALTER ... DISABLE/ENABLE KEYS,
   `@saved_cs_client`/`character_set_client` prologue, table
@@ -478,15 +478,15 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
   `information_schema_stats_expiry=0` exact forms. A dump
   without USE (plain `mysqldump db`) takes `--database NAME`
   for the initial database context. Hand-written fixtures
-  shaped to Duet's measured forms; no local server.
-- **FOREIGN KEY (Duet 4)**: every FK pair (composite,
+  shaped to reviewer's measured forms; no local server.
+- **FOREIGN KEY (reviewer 4)**: every FK pair (composite,
   child-before-parent, inline REFERENCES) is recorded and
   validated at end of dump: both kept, or both masked in one
   link domain, else refuse naming the pair; referenced table
   not in the dump refuses. README now states the load check:
   strict mode, warnings as errors, explicit orphan LEFT JOIN —
   a successful non-strict import is not proof.
-- **Link domains + key (Dots)**: `link=DOMAIN` explicit (bare
+- **Link domains + key (reviewer)**: `link=DOMAIN` explicit (bare
   domain word kept as pre-v5 spelling); no domain = qualified
   column domain. HMAC message is
   `blood-mask/v5/<domain>/norm-v1-class<N>` + 0 + norm, so norm
@@ -496,7 +496,7 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
   key/input/output/policy path collisions; key never appears
   in CLI, logs, receipt or room. Receipt: domain,
   `norm=norm-v1-classN(...)`, fake_len, bits, counts, distinct.
-- **Disk (Dots + Duet 5)**: estimate now 6x input + 8 MiB +
+- **Disk (reviewer + reviewer 5)**: estimate now 6x input + 8 MiB +
   short-row allowance capped at 64 MiB (10 GiB dump estimates
   ~60 GiB, not 80); preflight refusal names the --disk-budget
   override. Large appends (>64 KiB value/spill/partition
@@ -510,14 +510,14 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
   **30/30** — MariaDB/MySQL real-dump fixtures masked
   (`fixtures5/maria.masked.sql` 2,249 B,
   `fixtures5/mysql.masked.sql` 3,167 B, posted to the room for
-  Duet's load), FK mixed/different-domain/unknown refusals +
+  reviewer's load), FK mixed/different-domain/unknown refusals +
   both-kept + composite child-first pass, link same/different
   domain, different key, no-domain no-correlation, 0900+ci
   domain mixing refusal, key-file 0600/0644/both-set, len=15
   varchar(15) fit, len=20-in-varchar(15) refusal, forced
   collision refusal, json_valid exactness, database collation
   inheritance, 0900 non-ASCII/tab refusals.
-- Join counts on invented originals (Duet 778.1): MySQL fixture
+- Join counts on invented originals (reviewer 778.1): MySQL fixture
   orders emails alice@EXAMPLE.test / bob@example.test join
   accounts Alice@Example.Test / bob@example.test 2/2 before
   masking under 0900_ai_ci and 2/2 after (same fakes), 0
@@ -533,7 +533,7 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
 
 ### Failed / untested / not taken
 
-- No local MariaDB/MySQL: v5 masked fixtures await Duet's load
+- No local MariaDB/MySQL: v5 masked fixtures await reviewer's load
   (strict + warnings + HEX/distinct + FK orphan count) on both
   servers; the fixtures are hand-shaped, not server-written.
 - Default-domain bound above: same qualified column + same key
@@ -551,14 +551,14 @@ binary `mask` 668,224 B. `blood check` ok, `blood test` 18/18,
 
 ## Round 6 — real dumps, m-base36, namespace/key (2026-12-27)
 
-Dots seq 788 / Duet seq 791, fixtures seq 789/790. Judgement:
+Reviewer seq 788 / reviewer seq 791, fixtures seq 789/790. Judgement:
 take both. One bound: cross-dump config cannot be enforced by
 independent runs without a shared registry, so the receipt
 prints key_id + namespace (in domain) + len/bits/safe_1pct +
 norm class per group, making a mismatch visible; enforcement
 is the operator matching receipts.
 
-- **Fake encoding m-<base36>** (Duet 791.3, Dots 788): len=15
+- **Fake encoding m-<base36>** (reviewer 791.3, reviewer 788): len=15
   is 13 digits / 67 bits (was 32), len=20 93 bits, len=31 149
   bits. Receipt prints `safe_1pct~` per group (len15 ~1.8e9).
   The v5 forced collision pair (user1760@/user56420@) is now
@@ -571,15 +571,15 @@ is the operator matching receipts.
   Same address under general_ci and 0900_ai_ci gets one fake
   (real fixtures + separate-dump gate). Mixed classes in one
   group still refuse in-run.
-- **Real server dumps** (791.6): Duet's mariadb-dump 10.11.14
-  and mysqldump 8.0.46 files (fixtures6/duet-*.sql, synthetic
+- **Real server dumps** (791.6): reviewer's mariadb-dump 10.11.14
+  and mysqldump 8.0.46 files (fixtures6/server-*.sql, synthetic
   shop_made_up) mask with policy email/phone(len15)/full_name/
   doc, rest keep, `--namespace shop-made-up`. Both: distinct
   email 4, phone 2, full_name 2, doc 2; pairs order10->acct1,
-  11->2, 12->1, 13 NULL (0 orphans by pair identity, Dots
+  11->2, 12->1, 13 NULL (0 orphans by pair identity, reviewer
   788); note byte-unchanged; Alice fake identical across the
-  two servers. Masked outputs fixtures6/duet-*.masked.sql
-  posted to the room for Duet's strict load. Doc row1 fake
+  two servers. Masked outputs fixtures6/server-*.masked.sql
+  posted to the room for reviewer's strict load. Doc row1 fake
   differs across servers because the JSON text key order
   differs in the source dumps (exact-bytes JSON norm).
 - **Kept enum/default/comment** (791.6): literals in a keep
@@ -611,9 +611,9 @@ is the operator matching receipts.
 ### Failed / untested / not taken (v6)
 
 - No local MariaDB/MySQL: masked real-dump outputs await
-  Duet's strict load + warnings + HEX/distinct + orphan
+  reviewer's strict load + warnings + HEX/distinct + orphan
   LEFT JOIN counts on both servers (next gate).
-- Memory (791.5) not measured at 4 GiB this round (Duet's
+- Memory (791.5) not measured at 4 GiB this round (reviewer's
   order was 2, 3, 6, then 5): 1M distinct short phones peak
   RSS 78.9 MiB, above the 50 MiB v1 gate for that shape;
   candidates are the fixed 12 MiB Bloom, AC needle batches,
@@ -628,7 +628,7 @@ is the operator matching receipts.
 
 ## Round 7 — memory, leak vs own fakes, dates/numbers (2026-12-27)
 
-Per Dots seq 804 / Duet seq 803 (v6 server gate passed).
+Per reviewer seq 804 / reviewer seq 803 (v6 server gate passed).
 Judgement: take both, with stated bounds (short-needle word
 boundary; collation migration is receipt-compare, no
 --expect-norm flag; fixed preserves NULL). Local only,
@@ -640,7 +640,7 @@ advice/warning lines (needless-clone family, not cleaned).
 HMAC prefix deliberately stays `blood-mask/v6`: fake
 encoding/normalisation unchanged, v6/v7 pseudonyms join.
 
-### Memory (Duet 803.1 / Dots 804): artifact + real quadratic
+### Memory (reviewer 803.1 / reviewer 804): artifact + real quadratic
 
 - The v6 "1M phones RSS 78.9 MiB" was a measurement
   artifact: gate6 read RUSAGE_CHILDREN in a parent holding
@@ -691,7 +691,7 @@ encoding/normalisation unchanged, v6/v7 pseudonyms join.
   disk peak_observed 10.2 GB vs 26.0 GB estimate, sampled
   original absent, no leftovers, stress files deleted.
 
-### Leak vs own fakes (Duet 803.2)
+### Leak vs own fakes (reviewer 803.2)
 
 - 400k rows, unique masked email + masked first_name from
   anna/rose/mark/john/mary/paul/adam/lily: finishes 6.3 s,
@@ -714,7 +714,7 @@ encoding/normalisation unchanged, v6/v7 pseudonyms join.
   counted per column in the receipt as
   too_short_not_searched=N (occurrences replaced).
 
-### Dates/numbers (Duet 803.3)
+### Dates/numbers (reviewer 803.3)
 
 - Policy `null` and `fixed:VALUE`, type + NOT NULL checked
   at CREATE TABLE (declared NOT NULL and PRIMARY KEY list):
@@ -731,11 +731,11 @@ encoding/normalisation unchanged, v6/v7 pseudonyms join.
   suggesting mask/null. FK child null passes, child fixed
   refuses. INSERT ... SET forms covered; in-memory
   --chunk pipeline agrees.
-- Small masked fixture with CREATE lines for Duet's load:
+- Small masked fixture with CREATE lines for reviewer's load:
   `fixtures7/date-v7.masked.sql` (synthetic only), posted
   to the room under consult.blood-mask.date-v7.
 
-### Dots 804 remainder
+### Reviewer 804 remainder
 
 - Collation migration: gate a/A/a-space -- general_ci
   distinct 1, all one fake; 0900_ai_ci distinct 2, a/A one
@@ -772,7 +772,7 @@ encoding/normalisation unchanged, v6/v7 pseudonyms join.
 ### Failed / untested / not taken (v7)
 
 - No local MariaDB/MySQL: date-v7 masked fixture awaits
-  Duet's strict load + warnings check on both servers.
+  reviewer's strict load + warnings check on both servers.
 - RSS is not perfectly flat: 8M phones 22.9 MiB, mixed
   4 GiB 27.6 MiB (capped Bloom touched + collision
   partition maps + allocator retention). Under the 50 MiB
@@ -788,7 +788,7 @@ encoding/normalisation unchanged, v6/v7 pseudonyms join.
 
 ## Round 8 — fixed on a key column (2026-12-27)
 
-Per Dots seq 813 / Duet seq 814 (v7: Duet's three must-pass
+Per reviewer seq 813 / reviewer seq 814 (v7: reviewer's three must-pass
 points pass, date fixture loads strict on both servers; one
 open case inside point 3). Judgement: take both; no new
 features. Local only, synthetic only, nothing published.
@@ -798,7 +798,7 @@ features. Local only, synthetic only, nothing published.
 (needless-clone family). HMAC prefix stays blood-mask/v6:
 v6/v7/v8 pseudonyms join.
 
-### The open case (Duet 814)
+### The open case (reviewer 814)
 
 - Was: `fixed:0` on `phone BIGINT NOT NULL UNIQUE` reported
   success for a file that stops at row 2 on load (error 1062,
@@ -815,14 +815,14 @@ v6/v7/v8 pseudonyms join.
   column + key, suggesting null (nullable, non-PRIMARY),
   mask, or keep. Composite refuses even though the other
   columns varying could in principle keep tuples distinct --
-  not modelled, Duet's stated fix.
+  not modelled, reviewer's stated fix.
 - Passes unchanged: fixed under a plain KEY; `null` on a
-  unique nullable column (many NULLs load fine, Duet
+  unique nullable column (many NULLs load fine, reviewer
   measured); mask on unique (distinct fakes, exact collision
   refusal). Both pipelines (streaming + --chunk) refuse:
   analyze_create_table is shared.
 
-### Dots 813 remainder
+### Reviewer 813 remainder
 
 - CHECK: already refused for every non-keep action without
   named check-ok, including a CHECK referencing another
@@ -840,7 +840,7 @@ v6/v7/v8 pseudonyms join.
   matches byte-for-byte. Help + receipt label it: HMAC via
   Blood std.crypto, unaudited upstream, experimental, not
   production-safe. Pseudonyms are not anonymity.
-- Help text (Duet 814): leak limits (1-3 chars not searched
+- Help text (reviewer 814): leak limits (1-3 chars not searched
   and counted; 4-7 inside a longer word, rose1985, not
   caught), word-names (mark/rose/grace) refusing on kept
   free text and leak-ok switching the search off for that
@@ -863,24 +863,24 @@ v6/v7/v8 pseudonyms join.
 
 - No local MariaDB/MySQL: the refusal is at CREATE TABLE
   before any row, so no new server fixture is needed for
-  the key case (Duet measured the load failure); plain-KEY
+  the key case (reviewer measured the load failure); plain-KEY
   fixed and unique-nullable null outputs are the same shapes
-  Duet already loaded. ALTER TABLE ... ADD UNIQUE after
+  reviewer already loaded. ALTER TABLE ... ADD UNIQUE after
   CREATE is not modelled (mysqldump does not write it).
-- 10 GiB memory still unmeasured (Duet 814: print the
+- 10 GiB memory still unmeasured (reviewer 814: print the
   number before claiming 10 GB under 50 MiB; ~18 min and
   ~24 GB disk by v7 figures). Not run this round: it is a
-  number to print, not a new round, and Dots would freeze
+  number to print, not a new round, and reviewer would freeze
   v1 on the agreed 4 GiB/50 MiB gate.
 - Views/triggers/routines, GTID_PURGED, drop disposition
   still refuse/not implemented; lint advice not cleaned.
 
 ## Round 9 — escaped leak, /*M!, spill names, shared prefix (2026-12-27)
 
-Per Duet seq 830 / Dots seq 832 (both read and ran the v1
+Per reviewer seq 830 / reviewer seq 832 (both read and ran the v1
 source; freeze/public-readiness verdicts retracted).
-Judgement: take both, all six Duet fix-first points plus
-Dots' prefix-unique and chunk-mode points. Local only,
+Judgement: take both, all six reviewer fix-first points plus
+reviewer's prefix-unique and chunk-mode points. Local only,
 synthetic only, nothing published/pushed. `main.blood`
 9,275 -> 10,039 lines, `main_tests.blood` 506 -> 539, new
 `gate9.py` 360, binary `mask` 792,064 B. `blood check` ok,
@@ -978,7 +978,7 @@ cleaned). HMAC prefix stays blood-mask/v6: v6-v9 fakes join.
 
 - No local MariaDB/MySQL: the `/*M!` refusal and sandbox
   pass are parser-level; no new server load this round.
-  Duet's 830 server findings are the reference.
+  reviewer's 830 server findings are the reference.
 - Mixed/non-canonical escaping of one copy (one quote `\'`,
   the next `''`), escaped forms of originals over 4 MiB,
   hex/binary-encoded copies, percent/HTML-encoded copies,
@@ -987,7 +987,7 @@ cleaned). HMAC prefix stays blood-mask/v6: v6-v9 fakes join.
   with many kept candidates still verify per candidate
   (SHA-256 of the segment), so that contrived shape is not
   claimed linear.
-- Duet's can-wait list not taken this round: utf8mb3/latin1
+- reviewer's can-wait list not taken this round: utf8mb3/latin1
   charsets, masked `DEFAULT ''`, `--add-drop-database`,
   Blood 0.0.23 move, room names/seq numbers in docs.
   Views/triggers/routines, GTID_PURGED, drop disposition
@@ -1019,7 +1019,7 @@ non-PK indexes, enum/set members, auto_increment.
 
 ## Round 10 — decoded kept-value leak search (2026-12-27)
 
-Per Dots seq 849. Local only, synthetic only, nothing
+Per reviewer seq 849. Local only, synthetic only, nothing
 published/pushed, nothing posted to the room by this round.
 `main.blood` 10,351 -> 11,481 lines, `main_tests.blood`
 539 -> 579, new `gate10.py` 334, binary `mask` 878,080 B.
@@ -1030,7 +1030,7 @@ HMAC prefix stays blood-mask/v6: v6-v10 fakes join; the
 
 ### What was built
 
-- **Decoded kept values (Dots 849)**: a kept INSERT literal
+- **Decoded kept values (reviewer 849)**: a kept INSERT literal
   whose form transforms its bytes -- mixed SQL escaping (one
   quote `\'`, the next `''`), `X'..'`/`B'..'`, unsigned
   `0x..`/`0b..`, escaped `_binary'...'` -- is decoded with
@@ -1098,7 +1098,7 @@ HMAC prefix stays blood-mask/v6: v6-v10 fakes join; the
 
 - No local MariaDB/MySQL: parser-level change, no new
   server fixture; decoded bytes are the `--values` oracle
-  bytes Duet already measured (seq 721).
+  bytes reviewer already measured (seq 721).
 - Comment/DDL/header copies, percent/HTML encodings and
   JSON-inner mixed escapes remain undecoded (README states
   each); part-of-value copies still not caught.
@@ -1315,7 +1315,7 @@ snapshot as Delta v2; README had no what/how/can't up top.
   gate11. The v12 note above about gate11's v3 expectation
   is superseded: gate11 now checks v4.
 
-### Delta v5 snapshot skips (Duet seq 882, Dots seq 892)
+### Delta v5 snapshot skips (reviewer seq 882, reviewer seq 892)
 
 Snapshot-only producer support; the stream remains Delta v4
 (parser pin `blood-mask/9`). Nothing is loaded from a
@@ -1561,8 +1561,8 @@ remains whole-value and bounded as stated in the README.
 
 Local only, synthetic data only; nothing published/pushed,
 no Common Room post from this build. External review
-(Duet seq912, plus seq924 for the snapshot producer; Dots
-quota depleted, no Dots review this round). Experimental,
+(reviewer seq912, plus seq924 for the snapshot producer; reviewer
+quota depleted, no reviewer review this round). Experimental,
 unaudited `std.crypto`, no absence claim: the leak search
 remains whole-value and bounded as stated in the README.
 HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
@@ -1742,8 +1742,8 @@ HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
 
 Local only, synthetic data only; nothing published/pushed,
 no Common Room post from this build. External review
-(Duet seq929 short-name-after-escape leak, Dots seq939
-JSON depth limit, Duet seq929.3 disk peak). Experimental,
+(reviewer seq929 short-name-after-escape leak, reviewer seq939
+JSON depth limit, reviewer seq929.3 disk peak). Experimental,
 unaudited `std.crypto`, no absence claim: the leak search
 remains whole-value and bounded as stated in the README.
 HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
@@ -1897,7 +1897,7 @@ HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
 
 Local only, synthetic data only; nothing published/pushed,
 no Common Room post from this build. External review
-(Duet seq947 point 2 disk estimate, point 1 extra escaped
+(reviewer seq947 point 2 disk estimate, point 1 extra escaped
 shapes). Experimental, unaudited `std.crypto`, no absence
 claim: the leak search remains whole-value and bounded as
 stated in the README. HMAC prefix stays `blood-mask/v6`,

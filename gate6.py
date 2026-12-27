@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""blood-mask v6 gate (Dots seq 788 / Duet seq 791).
+"""blood-mask v6 gate (reviewer seq 788 / reviewer seq 791).
 
-Synthetic only. Real server-written dumps from Duet (seq
-789/790, fixtures6/duet-*.sql) masked and checked by exact
+Synthetic only. Real server-written dumps from reviewer (seq
+789/790, fixtures6/server-*.sql) masked and checked by exact
 pair identity; m-base36 fake (len=15 = 67 bits); collation
 class out of the HMAC; --namespace; key >= 32 bytes + key_id
 receipt; kept enum/default/comment; GTID refusal naming
 --set-gtid-purged=OFF; composite FK tuple + NULL; crafted
 disk-budget exceed end to end; 1M distinct phones in
-varchar(15) must finish (Duet check).
+varchar(15) must finish (reviewer check).
 """
 import os
 import pathlib
@@ -70,7 +70,7 @@ def fakes(data):
     return re.findall(rb"m-[0-9a-z]+", data)
 
 
-DUET_POL = (FIX / "duet.policy").read_text()
+SERVER_POL = (FIX / "server.policy").read_text()
 
 
 def main():
@@ -80,10 +80,10 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 1
 
-    # --- real server dumps (Duet seq 789/790) ---
+    # --- real server dumps (reviewer seq 789/790) ---
     masked = {}
-    for name in ("duet-maria", "duet-mysql"):
-        r, dst = mask(name + ".sql", None, DUET_POL,
+    for name in ("server-maria", "server-mysql"):
+        r, dst = mask(name + ".sql", None, SERVER_POL,
                       name + ".masked.out.sql",
                       extra=("--database", "shop_made_up",
                              "--namespace", "shop-made-up"))
@@ -104,7 +104,7 @@ def main():
               in r.stderr
               and b"distinct domain=ns:12:shop-made-up:doc values=2"
               in r.stderr, r.stderr.decode().strip()[-300:])
-        # exact pair identity (Dots 788): order10->account1,
+        # exact pair identity (reviewer 788): order10->account1,
         # 11->2, 12->1, 13 NULL; orphans 0 by construction
         check(f"{name}: pairs 10->1 11->2 12->1, 13 NULL",
               len(fs) == 16 and fs[13] == fs[0] and fs[14] == fs[4]
@@ -123,15 +123,15 @@ def main():
               b"key_id=" in r.stderr
               and KEY["BLOOD_MASK_KEY"].encode() not in r.stderr
               and KEY["BLOOD_MASK_KEY"].encode() not in out)
-    # class out of HMAC (Duet 791 point 2): Alice fake identical
+    # class out of HMAC (reviewer 791 point 2): Alice fake identical
     # in general_ci (Maria) and 0900_ai_ci (MySQL) files
-    fa = fakes(masked["duet-maria"])
-    fb = fakes(masked["duet-mysql"])
+    fa = fakes(masked["server-maria"])
+    fb = fakes(masked["server-mysql"])
     check("cross-collation: same address, one fake (general_ci "
           "== 0900_ai_ci)", fa and fb and fa[0] == fb[0]
           and fa[4] == fb[4])
 
-    # --- kept enum/default/comment (Duet 791 point 6) ---
+    # --- kept enum/default/comment (reviewer 791 point 6) ---
     settings = (
         "USE `synthetic`;\n"
         "CREATE TABLE `settings` (`id` int NOT NULL, "
@@ -243,7 +243,7 @@ def main():
           len(fakes_by_coll) == 2 and fakes_by_coll[0]
           and fakes_by_coll[0][0] == fakes_by_coll[1][0])
 
-    # --- composite FK tuple + NULL component (Dots 788) ---
+    # --- composite FK tuple + NULL component (reviewer 788) ---
     comp_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `p` (`a` varchar(50) COLLATE utf8mb4_general_ci, "
@@ -287,7 +287,7 @@ def main():
           r.returncode != 0 and not dst.exists()
           and b"--set-gtid-purged=OFF" in r.stderr)
 
-    # --- crafted disk-budget exceed, end to end (Dots 788) ---
+    # --- crafted disk-budget exceed, end to end (reviewer 788) ---
     # 2M single-column 5-char distinct codes: spill per row is
     # fixed-cost, input per row is 9 bytes, live temp+spill
     # passes the preflight estimate mid-run.

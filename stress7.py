@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v7 memory scaling (Dots seq 804 / Duet seq 803).
+"""blood-mask v7 memory scaling (reviewer seq 804 / reviewer seq 803).
 
 Synthetic only. Isolated child RSS (fresh helper parent --
 RUSAGE_CHILDREN in a fat parent carries the parent's own
