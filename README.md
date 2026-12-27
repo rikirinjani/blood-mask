@@ -104,6 +104,8 @@ python3 gate9.py                      # escaped/trailing-space leak, /*M! whitel
 python3 gate10.py                     # decoded kept-value leak (mixed-escape + hex X'' kept note refuse, sentinel, scale RSS)
 python3 gate11.py                     # plain IN OUT refuses/--copy, kept-text receipt warnings, null/fixed leak source_action, scoped leak-ok=, snapshot v4 descriptors
 python3 gate12.py                     # scoped suffix bypass, disk estimate/Bloom second filter, NOTE_VERBOSITY, leak copies
+python3 gate13.py                     # disk double-count 1.1-1.4M rows, trailing-space trimmed all actions, kept-JSON decoded strings, uncapped estimate
+python3 gate14.py                     # JSON member names, kept TEXT JSON object/array decoding, scoped independence, Bloom cap
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 BLOOD_MASK_DEBUG_RSS=1 ./mask ...     # phase VmHWM to stderr
@@ -146,6 +148,7 @@ hex-encoded):
 !blood-delta-stream<TAB>4<TAB>blood-mask<TAB>9
 !schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks<TAB>indexes<TAB>extras
 !drop<TAB>db_hex<TAB>table_hex
+!skip<TAB>db_hex<TAB>name_hex<TAB>view|trigger
 db_hex<TAB>table_hex<TAB>column_hex<TAB>row<TAB>kind<TAB>value_hex
 !receipt<TAB>4<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
 ```
@@ -165,7 +168,7 @@ the PRIMARY KEY is the `pk` field, not repeated there), and
 reads as innodb) plus per-table unmodeled-presence tokens
 (`check_constraints`, `generated_columns`, `column_comments`,
 `on_update`, `table_options`, `table_comment`,
-`partitioning`). Presence only -- Delta reports
+`partitioning`, `unsupported_charset`). Presence only -- Delta reports
 `complete=false` / `full_schema_unknown=true` for such a
 table instead of an unqualified identical, and its
 `--strict` refuses. Column order is the `cols` order and is
@@ -203,6 +206,28 @@ CHECK contents, generated expressions, comment text,
 ON UPDATE expressions, table-option values and partitioning
 are NOT modelled, only their per-table presence (`extras`
 above); engine and FK names/actions ARE modelled.
+
+Snapshot-only skips (Delta v5; the stream stays v4): nothing
+is loaded from a snapshot stream, so objects Delta cannot
+compare are named and skipped instead of refusing the whole
+dump. A plain or mysqldump conditional-comment
+`CREATE VIEW`, and a plain, `DEFINER=...`, or
+`DELIMITER`-wrapped `CREATE TRIGGER`, emit one
+`!skip<TAB>db_hex<TAB>name_hex<TAB>view|trigger` line and
+nothing of the definition/body; `DROP VIEW`/`DROP TRIGGER`
+emit nothing (the final CREATE, if any, carries the skip).
+Delta counts the good tables and reports the item with
+`complete=false`. A table whose table/column charset or
+collation is utf8mb3 or latin1 (including inherited database
+defaults) is emitted normally plus the `unsupported_charset`
+extras token, and Delta skips that table by name; its rows
+are still receipt-counted. Plain partitioning and the MySQL
+`/*!50100 PARTITION BY ... */` conditional fragment both set
+the `partitioning` presence token. This is snapshot-only:
+mask/values modes still refuse views, triggers, DELIMITER,
+and utf8mb3/latin1, and snapshot mode still refuses other
+charsets, routines/events, and other unmodelled CREATE
+objects.
 
 An empty created table is present in the schema and in the
 receipt row counts with 0 rows, so empty is distinguishable
@@ -396,9 +421,9 @@ escaped backtick):
   (`/*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY, NOTE_VERBOSITY=0 */`)
   with its closing restore line
   (`/*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */`)
-  pass; the closing form is guessed symmetric to the header
-  and is untested against a real 11.8 dump on this machine
-  (synthetic fixture only). Any other `/*M!` payload refuses
+  pass; both lines were verified against a real
+  mariadb-dump 11.8.3 dump (masks, loads back into 11.8.3
+  with no warnings; counts, joins and kept values equal). Any other `/*M!` payload refuses
   in every mode, and `/*+` optimizer-hint comments refuse. After masking, a
   case-insensitive (ASCII only) whole-file leak search looks
   for every distinct masked/marker/nulled/fixed original
@@ -415,12 +440,14 @@ escaped backtick):
   the receipt therefore lists every kept text column as
   `warning kept_text=... whole_value_leak_search_only`), in their raw form and in canonical escaped forms
   (SQL backslash escapes, doubled quotes, JSON escapes and
-  JSON-inside-SQL), with the trimmed normalised form for
-  pad-space `_ci` (the JSON `\/` form is always staged when
-  the original contains a slash). A binary column nulled
-  from an unsigned `0x..`/`0b..` literal is searched by its
-  decoded bytes as well as the hex text, and a nulled value
-  with trailing spaces is also searched trimmed. Kept INSERT
+  JSON-inside-SQL), and with the trailing-space trimmed form
+  for every action and collation (a kept `call Bob Example`
+  refuses a masked `Bob Example ` under `0900_ai_ci`, `_bin`,
+  `exact` and `marker` alike; the fake is unchanged; the
+  JSON `\/` form is always staged when the original contains
+  a slash). A binary column nulled from an unsigned
+  `0x..`/`0b..` literal is searched by its decoded bytes as
+  well as the hex text, trimmed included. Kept INSERT
   values are also searched
   decoded: a transformed kept literal (mixed SQL escaping,
   `X'..'`/`B'..'`, unsigned `0x..`/`0b..`, escaped
@@ -429,19 +456,42 @@ escaped backtick):
   originals only, so a mixed-escape or hex kept note spelling
   an original refuses, while a decoded literal backslash-n
   does not false-match a newline original; a match must lie
-  inside one kept value; bare `keep leak-ok` columns are
+  inside one kept value. Escaped JSON strings are also
+  decoded and searched as their decoded values -- object
+  member names as well as string values, duplicate member
+  names and nested numeric/string arrays included, each
+  decoded string searched separately so a match cannot
+  cross a JSON value boundary (`["\u0041nn","\u0061"]`
+  does not make `Anna`), and a scoped `leak-ok=` allowance
+  judges a decoded member name and a value from another
+  source independently (allowing the member name's source
+  does not allow the value's). This applies to a known JSON
+  column (MariaDB `longtext` + `CHECK (json_valid(col))`
+  is the main server form, since MariaDB JSON is longtext
+  and `\u` escapes reach the dump through it and through
+  TEXT on both servers; a MySQL JSON column is
+  server-decoded on dump, so its `\u` form is kept for
+  hand-made files only) and to a kept text value whose
+  first non-whitespace byte is `{` or `[` and which is a
+  whole valid JSON document, searched in addition to the
+  raw form. Escape levels are distinguished: a short
+  original after a `\u201c` or `\r` escape refuses, while
+  `\u0042Anna` (decodes to the longer word `BAnna`) and a
+  literal escaped backslash-n pass. Malformed JSON (in a
+  JSON column or in text) is not decoded and keeps the
+  raw/canonical result, which still refuses a raw copy;
+  a JSON scalar or bare `\u` escapes in a text column are
+  likewise raw/canonical only -- the `kept_text` receipt
+  warning states this bound. Bare `keep leak-ok` columns are
   excluded by name, scoped `leak-ok=` columns are searched
   with only their named sources suppressed. An odd-length `X'..'` kept literal
   refuses undecodable, as `--values` does. Still not decoded:
   comment/DDL/header copies (searched raw/canonical only;
   an original over 4 MiB in escaped form there may not be
-  caught), percent/HTML encodings, and mixed escaping inside
-  a kept JSON value's inner JSON layer (canonical JSON forms
-  are searched in the raw output); non-ASCII case is not folded
+  caught) and percent/HTML encodings; non-ASCII case is not folded
   (`É` does not match `é`; accents are never folded). Short originals (4-7 bytes) need
   a word boundary (masked `Rose` with kept city `Rosemont`
-  passes; kept note `call Rose` refuses, as does `Rose`
-  standing after a JSON `\n`/`\t` escape); long originals
+  passes; kept note `call Rose` refuses); long originals
   (>=8 bytes) match anywhere. A short original embedded in a
   longer alphanumeric token is not caught. Bare
   `keep leak-ok` names one kept column whose values may
@@ -491,7 +541,7 @@ that 0700 directory behind, identifiable by name; a later run
 never auto-deletes it and no secure-erasure claim is made.
 Disk budget: `--disk-budget BYTES` (default = preflight
 estimate: mask 6x input + 8 MiB + a short-row allowance
-capped at 192 MiB, plus up to 3x input capped at 192 MiB for
+capped at 192 MiB, plus 3x input (uncapped) for
 decoded kept values, the second raw-originals needle set and
 24-byte span records when the policy has both keep and
 non-keep columns, plus up to 2x input capped at 128 MiB for
@@ -506,9 +556,16 @@ actual free space. Measured peak at 20 MiB input is ~5.3x
 input. Memory (isolated child RSS): streaming base
 ~3.8 MiB; distinct/collision leaf maps bounded by the 1 MiB
 spill leaf; Bloom adaptive (~10 bits/needle worst-case,
-64 KiB floor, 12 MiB cap; the long-needle join runs a second
-length+hash Bloom filter, checked before a candidate record
-is written, so prefix hits do not spill quadratic records);
+64 KiB floor, capped at 16 MiB per filter -- it grows with
+the needle file at ~1/17 of the needle spill per filter
+until the cap binds past ~272 MiB of needle spill; the
+long-needle join runs a second length+hash Bloom filter,
+checked before a candidate record is written, so prefix
+hits do not spill quadratic records, and Bloom memory on
+that join is at most 32 MiB. Past the cap the filter
+saturates and false positives cost candidate spill/time,
+disk-budget counted, never correctness: exact verification
+decides every candidate);
 AC needle batches capped at
 256 KiB; partition writers capped at 256 (16 KiB buffers);
 spill partition files are short counter names (`s<n>`) inside
@@ -518,11 +575,17 @@ length+hash join partitioned by whole-needle hash, so many
 values sharing an 8-byte prefix spread across partitions
 instead of concentrating in one (needles over 4096 bytes
 verify by exact prefix + SHA-256).
-Distinct phones same table: 1M 11.2 MiB, 2M 11.3, 4M 13.9,
-8M 22.9 (growth is the capped Bloom being touched plus
-allocator retention, not per-row state: repeated values
-spill a record per row on disk but stage one needle per
-distinct value). A single 16 MiB literal masks at ~36 MiB
+Distinct phones same table (`stress7.py phones 4 8`,
+isolated child RSS, default disk budget): 4M rows
+(94,901,474 B in) 23.9 MiB RSS, disk `peak_observed`
+674,800,098 B (~7.1x input), 25.2 s; 8M rows
+(190,913,874 B in) 40.1 MiB RSS, disk `peak_observed`
+1,350,711,122 B (~7.1x input), 54.9 s -- under the
+50 MiB RSS target at 8M, with the 16 MiB Bloom cap not
+yet binding at these sizes (it bounds Bloom memory as
+originals grow past them, at candidate-spill cost).
+Repeated values spill a record per row on disk but stage
+one needle per distinct value. A single 16 MiB literal masks at ~36 MiB
 RSS. Declared caps refuse rather than exceed: token 17 MiB,
 statement 8 MiB/200k tokens, 1M pseudonyms or 1.5M needles
 per spill partition. `BLOOD_MASK_DEBUG_RSS=1` prints phase
@@ -533,6 +596,15 @@ MySQL 8.0.46 with 0 errors/warnings and exact
 HEX/distinct/pairs, including the masked real-dump-shaped
 outputs in `fixtures6/`. The date fixture
 `fixtures7/date-v7.masked.sql` (synthetic only, CREATE lines
-included) awaits the same load, and the MariaDB 11.8
-NOTE_VERBOSITY closing line is untested against a real 11.8
-dump here (see above).
+included) awaits the same load. The MariaDB 11.8
+NOTE_VERBOSITY header and closing lines were verified
+against a real mariadb-dump 11.8.3 dump (see above).
+Tested size here: clean synthetic dumps up to 1.4M rows
+(~160 MiB, four masked columns plus a kept note) and 8M
+distinct-phone rows in one masked column (~191 MiB in,
+40.1 MiB RSS, ~1.35 GB disk peak) pass the default disk
+budget; larger inputs, and multi-column shapes at
+multi-million rows (~0.5-1 GiB), are untested on this
+machine and may need a raised `--disk-budget` -- the
+estimate is a heuristic, not a bound, and live checkpoints
+refuse closed past it.

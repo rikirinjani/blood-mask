@@ -1314,3 +1314,245 @@ snapshot as Delta v2; README had no what/how/can't up top.
   FK meta, unique fallback, db/db-map, short-row disk) and
   gate11. The v12 note above about gate11's v3 expectation
   is superseded: gate11 now checks v4.
+
+### Delta v5 snapshot skips (Duet seq 882, Dots seq 892)
+
+Snapshot-only producer support; the stream remains Delta v4
+(parser pin `blood-mask/9`). Nothing is loaded from a
+snapshot stream, so objects Delta cannot compare are named
+and skipped instead of refusing the whole dump:
+
+- Plain and mysqldump conditional-comment `CREATE VIEW`, and
+  plain, `DEFINER=...`, or `DELIMITER`-wrapped
+  `CREATE TRIGGER`, emit one
+  `!skip<TAB>db_hex<TAB>name_hex<TAB>view|trigger` line and
+  nothing of the definition/body. `DROP VIEW`/`DROP TRIGGER`
+  emit nothing. Delta counts the good tables and reports the
+  skipped item with `complete=false`.
+- utf8mb3/latin1 table or column charset/collation (including
+  inherited `CREATE DATABASE` defaults) is emitted with the
+  `unsupported_charset` extras token; Delta skips that table
+  by name, rows receipt-counted.
+- Plain partitioning and the MySQL
+  `/*!50100 PARTITION BY ... */` conditional fragment both
+  set the `partitioning` presence token.
+- Mask/values modes still refuse views, triggers, DELIMITER,
+  and utf8mb3/latin1. Snapshot mode still refuses other
+  charsets, routines/events, and other unmodelled CREATE
+  objects. No claim is made for those forms.
+
+Touched: snapshot/charset/DELIMITER paths in `main.blood`,
+three snapshot-skip checks in `gate11.py`, the README
+snapshot section, and this note. Verified 2026-12-27:
+`blood check` ok, `blood test` passed=26 failed=0 (cached),
+`blood build -o mask` ok, `gate11.py` 43/43, `gate12.py`
+38/38, and blood-delta `gate.py` GATE PASS (158 ok lines,
+including Mask-integration v5 cases). `blood lint` exit 1
+(advice; not lint-clean). Other Mask gates not rerun in
+this round. No real MySQL/MariaDB server dump was used;
+forms are synthetic server-shaped DDL through Mask's parser.
+Local only; nothing published or pushed.
+
+## Round 13 — disk double-count, trailing-space, kept-JSON decoding (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed.
+Experimental, unaudited `std.crypto`, no absence claim: the
+leak search remains whole-value and bounded as stated in the
+README.
+
+### What was fixed
+
+- Disk double-count: the `process_spill_leaf` checkpoint
+  added needle/short/pseudo/raw/raw-short/kept writer bytes
+  to `disk_base`, which already counted every registered
+  spill file via `disk_observe_files`; the same sum in
+  `stage_one_needle`'s large-needle reserve. Both now
+  observe the files themselves (`disk_observe_files` with
+  the temp output path, kept on the pipe) and reserve
+  against that. Clean synthetic dumps of 1.1M/1.2M/1.3M/
+  1.4M rows (four masked columns + kept note, inputs
+  130.9/143.1/155.3/167.5 MB) pass the default budget;
+  observed peaks 1068/1165/1264/1362 MB (~8.1x input on
+  this shape), wall 49-65 s each in gate13.
+- Trailing-space original leak: the trimmed form is now an
+  extra needle for every action and collation (staged in
+  `stage_needle` for the spill pipeline, expanded in
+  `leak_check_memory` for --chunk), with its own canonical
+  escaped forms; fake/norm unchanged. `Bob Example `
+  masked with kept `call Bob Example` refuses under
+  utf8mb4_0900_ai_ci, utf8mb4_bin, exact and marker.
+  A nulled binary `0x..` value's decoded bytes are also
+  searched trimmed (`0x426f62204578616d706c6520` refuses
+  the trimmed copy, both pipelines).
+- Short name after JSON escapes, by decoding rather than
+  a blanket boundary exception: kept JSON columns have
+  their escaped JSON string values decoded
+  (`json_decoded_strings`, surrogate pairs included) and
+  searched as decoded kept values in both pipelines; the
+  v12 preceding-`\n`/`\t` boundary exception is removed,
+  and a following `\uXXXX` decoding to a word byte
+  continues the word. `{"t": "\u201cAnna\u201d"}` and
+  `\rAnna`/`\nAnna` refuse; `\u0042Anna` (BAnna),
+  `Anna\u0042` (AnnaB) and a literal escaped backslash-n
+  pass — memory (--chunk), streaming and 30k-row spill
+  cases in gate13.
+- Big-file estimate: the decoded-kept/second-set/span
+  part is uncapped 3x input (was capped at 192 MiB;
+  gate13 checks the exact estimate on a sparse 100 MiB
+  input), and Bloom filters grow with the needle file
+  (~1/17 of needle spill per filter, two on the
+  long-needle join) instead of stopping at 12 MiB, so
+  memory is no longer flat at tens of millions of
+  originals. README states the tested size (1.4M rows /
+  ~160 MiB here) and that larger is untested.
+- MariaDB 11.8: NOTE_VERBOSITY header and closing lines
+  verified against a real mariadb-dump 11.8.3 dump
+  externally (masks, loads back, counts/joins/kept equal);
+  guessed/untested wording removed from README.
+
+### Gate results
+
+- blood check ok; blood test 26/26 (new v13 unit test:
+  trimmed needle, null 0x trim, JSON decoded strings
+  incl. surrogate pair, following-`\u` boundary);
+  blood lint rc 1 (pre-existing advice/warnings).
+- gate 14/14 refused+sentinel, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23, gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 25/25, gate11 40/40
+  (43/43 after the parallel Delta v5 snapshot-skip checks
+  landed in the same tree; final integrated tree re-verified
+  blood test 26/26, gate11 43/43, gate12 38/38,
+  gate13 33/33, no conflict or lost edit),
+  gate12 38/38, gate13 33/33.
+
+### Failed / untested / not taken (v13)
+
+- Not run at 4M/8M rows here: whether uncapped estimate +
+  growing Bloom filters bring the ~0.5-1 GiB shape back
+  under the default budget at ~7x is untested on this
+  machine; README says so. No 10 GB, no MySQL 8.4, no
+  local MariaDB/MySQL load gate.
+- Kept JSON decoding covers escaped string values of a
+  valid JSON document in a known JSON column; JSON text
+  in a text column/comment is still raw/canonical only,
+  and an invalid-JSON kept value falls back to that.
+- Disk estimate remains a heuristic; extreme shapes past
+  it refuse closed naming --disk-budget.
+
+## Round 14 — JSON member names, kept TEXT JSON, Bloom cap (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. Experimental,
+unaudited `std.crypto`, no absence claim: the leak search
+remains whole-value and bounded as stated in the README.
+
+### What was fixed
+
+- JSON member names: escaped JSON strings are decoded and
+  searched as member names as well as string values, in
+  both pipelines. A masked `Anna` with a kept
+  `{"\u0041nna":1}` refuses (output untouched) in a MySQL
+  `json` column, MariaDB `longtext` + `CHECK
+  (json_valid(doc))`, and kept `text`/`varchar`, streaming
+  and `--chunk`, plus a 30k-row spill case. Duplicate
+  member names, nested numeric/string arrays (numeric
+  originals via the raw search, short numeric at a
+  boundary included), and valid escape pairs (surrogate
+  pair, `\"`, `\\`, `\/`, `\b\f\t`, curly-quote member
+  name) are covered in gate14. Each decoded string is a
+  separate search entry, so a match cannot cross a JSON
+  value boundary (`["\u0041nn","\u0061"]`,
+  `{"\u0041nn":"a"}` pass). Scoped `leak-ok=` allowances
+  judge a decoded member name and a value from another
+  source independently: allowing the name source still
+  refuses the other source standing as the value, and
+  vice versa, in text, MariaDB form, `--chunk`, and at
+  30k spill scale; allowing both passes. Malformed JSON
+  is not decoded and does not suppress the raw/canonical
+  search: `{"t":"Anna",}` refuses raw in text and MariaDB
+  form, while `{"\u0041nna":1,}` (malformed, escaped only)
+  passes raw-only, as documented.
+- Kept TEXT JSON: a kept text value whose first
+  non-whitespace byte is `{` or `[` and which is a whole
+  valid JSON document now gets the same decoded search as
+  a known JSON column, in addition to the raw form
+  (`kept_json_strings`; a plain literal that cannot start
+  JSON text is not decoded just to check). Checks, all
+  refuse with output untouched: kept TEXT
+  `{"t":"Jos\u00e9 Example"}` against an exact masked
+  `José Example`, kept TEXT `{"t":"\u201cAnna\u201d"}`
+  against masked `Anna`, both also in MariaDB
+  `longtext` + `CHECK (json_valid(doc))` form (the main
+  server case: MariaDB JSON is longtext and `\u` escapes
+  reach the dump through it and through TEXT on both
+  servers) and in a MySQL `json` column (server-decoded
+  on dump, so that `\u` form is hand-made files only;
+  README says so). Leading whitespace, top-level array,
+  INSERT SET and hex-spelled JSON text also refuse.
+  Must-pass holds: kept TEXT `{not json \u0042Anna`
+  passes (invalid JSON keeps the raw result), both
+  pipelines. Left out, stated in README and in the
+  `kept_text` receipt warning: a JSON scalar or bare
+  `\u` escapes in a text column, malformed JSON, and
+  comment/DDL/header copies are raw/canonical only.
+- Bloom cap: filters are capped at 16 MiB per filter
+  (two on the long-needle join, so Bloom memory
+  <= 32 MiB) instead of growing uncapped with the needle
+  file; the cap binds past ~272 MiB of needle spill per
+  filter. Past the cap, false positives cost candidate
+  spill/time (disk-budget counted, refuses closed past
+  it), never correctness. Help and the receipt
+  (`bloom<=16MiB/filter`) state the cap. Identical
+  pre-existing distinct-phones workload
+  (`stress7.py phones 4 8`, isolated child RSS, default
+  disk budget, disk line now printed by stress7):
+  4M rows, input 94,901,474 B, RSS 23.9 MiB, disk
+  `peak_observed` 674,800,098 B (~7.1x input) of budget
+  1,063,828,466, wall 25.2 s; 8M rows, input
+  190,913,874 B, RSS 40.1 MiB, disk `peak_observed`
+  1,350,711,122 B (~7.1x input) of budget
+  1,927,940,066, wall 54.9 s. Both under the previous
+  50 MiB RSS target; the cap does not yet bind at these
+  sizes (uncapped baseline measured first: 24.0/40.0 MiB,
+  26.3/55.1 s), it bounds Bloom memory beyond them.
+  README tested-size promise updated accordingly: 1.4M
+  rows four masked columns + kept note, and 8M
+  distinct-phone rows one masked column; larger and
+  multi-column multi-million shapes untested.
+
+### Gate results
+
+- blood check ok; blood test 27/27 (new v14 unit test:
+  member names, duplicates, nested arrays, cross-boundary
+  separation, escape pairs, kept-text object/array-only
+  bound, malformed/scalar/bare raw-only, plain-literal
+  peek, Bloom floor/growth/cap; the v7 sizing assertion
+  updated to the cap); blood lint rc 1 (316 advice lines,
+  pre-existing style).
+- gate 14/14 refused+sentinel, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23 (1M phones
+  5.6 s, isolated RSS 19.9 MiB), gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 25/25, gate11 43/43,
+  gate12 38/38, gate13 33/33 (1.1-1.4M rows pass the
+  default budget, peaks 1,067,940,239 / 1,165,465,175 /
+  1,263,563,992 / 1,361,662,491 B, wall 47.9-59.2 s),
+  gate14 **64/64**.
+
+### Failed / untested / not taken (v14)
+
+- No local MariaDB/MySQL load gate (none on this
+  machine); MariaDB/MySQL JSON forms are synthetic
+  server-shaped fixtures through the parser, as before.
+  The MySQL `json`-column `\u` case is hand-made-files
+  only by construction (server decodes on dump).
+- JSON scalar / bare `\u` escapes in kept text, malformed
+  JSON, and comment/DDL/header copies remain
+  raw/canonical only (README + `kept_text` warning state
+  it); percent/HTML encodings still not decoded.
+- Bloom cap saturation past ~272 MiB needle spill per
+  filter is untested at that scale here (no >8M-row run);
+  the cost is candidate spill/time under the disk budget,
+  exact verification unchanged. Multi-column
+  multi-million-row shapes (~0.5-1 GiB) remain untested.
+- Disk estimate remains a heuristic; extreme shapes past
+  it refuse closed naming --disk-budget.

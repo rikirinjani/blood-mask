@@ -1,6 +1,42 @@
 namespace mask
 
-// blood-mask v12 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v14 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v14 (external review): JSON object member names are searched
+// decoded as well as string values (a kept {"\\u0041nna":1}
+// refuses a masked Anna; duplicate member names, nested
+// numeric/string arrays and valid escape pairs included, each
+// decoded string searched separately so a match cannot cross
+// a JSON value boundary, and scoped leak-ok allowances judge
+// a decoded member name and a value from another source
+// independently); malformed JSON falls back to the raw /
+// canonical search, which still refuses a raw copy. A kept
+// TEXT value whose first non-whitespace byte is { or [ and
+// which is a whole valid JSON document gets the same decoded
+// search as a known JSON column (MariaDB longtext +
+// CHECK json_valid is the main server form; a MySQL JSON
+// column is server-decoded on dump, so its \\u form is
+// hand-made files only); invalid JSON text keeps the raw
+// result. Bloom filters are capped at 16 MiB per filter
+// (two on the long-needle join) instead of growing uncapped;
+// past the cap false positives cost candidate spill/time,
+// never correctness. HMAC prefix stays blood-mask/v6.
+// v13 (external review): disk checkpoints no longer double-count
+// spill files already in disk_base (clean 1.1-1.4M-row dumps pass
+// the default budget again); a trailing-space original is also
+// searched trimmed for EVERY action and collation (mask under
+// 0900_ai_ci/_bin/exact and marker included, fake unchanged),
+// including a nulled binary 0x.. decoded value; kept JSON columns
+// have their JSON string values decoded (only strings containing
+// an escape) and searched, so a short original after \u201c or
+// \r refuses while \u0042Anna (decodes to the longer word BAnna)
+// and a literal escaped backslash-n pass -- the blanket
+// preceding-escape boundary exception is gone, escape levels are
+// distinguished by decoding; the decoded-kept part of the disk
+// estimate is uncapped (3x input) and Bloom filters grow with
+// the needle file instead of stopping at 12 MiB. MariaDB 11.8
+// NOTE_VERBOSITY header+closing verified against a real
+// mariadb-dump 11.8.3 dump externally. HMAC prefix stays
+// blood-mask/v6: fakes join.
 // v12: scoped leak-ok suffix bypass closed -- the AC scan
 // enumerates every terminal ending at one position (out_link
 // chain, differing-source suffix needles marked in the build),
@@ -54,7 +90,7 @@ namespace mask
 // only when a transformed kept value exists, reusing the AC /
 // Bloom / length+hash machinery with span-skipping inverted to
 // require-inside-a-kept-value. Memory stays bounded by the same
-// caps (token, AC 256 KiB per set, adaptive Bloom <=12 MiB).
+// caps (token, AC 256 KiB per set, adaptive Bloom, uncapped).
 // HMAC prefix stays blood-mask/v6: v6-v10 fakes join.
 // v9 (Duet seq 830 / Dots seq 832, source run by both): leak
 // search stages canonical escaped forms of each whole original
@@ -87,7 +123,7 @@ namespace mask
 // 1M phones peak ~15 MiB, and the short-needle AC batch rescan
 // was the real quadratic cost -- short needles now dedup, stage
 // once per distinct value, and take the Bloom candidate path at
-// scale; Bloom is sized adaptively, capped 12 MiB). Leak search
+// scale; Bloom is sized adaptively). Leak search
 // vs own fakes: replacement spans and named `keep leak-ok` kept
 // spans are skipped, short (4-7 byte) needles need a word
 // boundary (Rosemont passes, 'call Rose' refuses), refusals name
@@ -590,9 +626,8 @@ fn sql_mode_ok(data: [u8], s: u64, e: u64) -> bool {
 // (v12, MariaDB 11.8) the NOTE_VERBOSITY header line
 //   /*M!100616 SET @OLD_NOTE_VERBOSITY=@@NOTE_VERBOSITY,
 //      NOTE_VERBOSITY=0 */;
-// with its closing restore line, guessed symmetric to the
-// header and NOT yet tested against a real 11.8 dump on this
-// machine (synthetic fixture only):
+// with its closing restore line, both verified against a
+// real mariadb-dump 11.8.3 dump (v13):
 //   /*M!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */;
 // Any other /*M! payload is executable SQL on MariaDB that
 // this parser has not modelled, so it refuses.
@@ -633,7 +668,8 @@ fn is_maria_cond(data: [u8], s: u64, e: u64) -> bool {
 // (or be a bare quoted literal like /*!80000 '+'*/), sql_modes that would
 // change lexing are refused, and inner string literals are inventoried.
 fn check_cond(data: [u8], starts: Vec<u64>, ends: Vec<u64>, t: u64,
-              mut stats: Vec<u64>) -> (bool, u64, str) {
+              mut stats: Vec<u64>, snapshot: bool)
+        -> (bool, u64, str) {
     let s = starts[t]
     if is_maria_cond(data, s, ends[t]) {
         if is_allowed_maria_cond(data, s, ends[t]) {
@@ -667,6 +703,14 @@ fn check_cond(data: [u8], starts: Vec<u64>, ends: Vec<u64>, t: u64,
     // compare inner first word against the whitelist
     let words: Vec<str> = ["SET", "CREATE", "ALTER", "DROP", "DEFINER",
                            "DEFAULT", "IF"]
+    if snapshot {
+        // mysqldump view/partition fragments: in snapshot
+        // mode nothing is loaded, so the view is named as a
+        // skipped item and partitioning as presence instead
+        // of refusing the whole dump (Delta v5)
+        words.push("VIEW")
+        words.push("PARTITION")
+    }
     for wi in 0..words.len() {
         let kb = std.bytes.of_str(words[wi])
         if p - w0 == kb.len() {
@@ -1024,7 +1068,8 @@ fn object_keyword(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // Every string literal is accounted: INSERT values, or body_literals.
 fn validate_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                       ends: Vec<u64>, a: u64, b: u64,
-                      mut stats: Vec<u64>) -> (bool, u64, str) {
+                      mut stats: Vec<u64>, snapshot: bool)
+        -> (bool, u64, str) {
     // conditional comments anywhere in the statement + literal inventory
     let stmt_strings: u64 = 0
     for t in a..b {
@@ -1033,7 +1078,7 @@ fn validate_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         }
         if kinds[t] == T_COND {
             let (okc, posc, errc) = check_cond(data, starts, ends, t,
-                                               mut stats)
+                                               mut stats, snapshot)
             if !okc { return (false, posc, errc) }
         }
     }
@@ -1221,7 +1266,8 @@ fn validate(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             return (false, starts[first], "unbalanced ( (closed)")
         }
         let (oks, poss, errs) = validate_statement(
-            data, kinds, starts, ends, first, term_at, mut stats)
+            data, kinds, starts, ends, first, term_at, mut stats,
+            false)
         if !oks { return (false, poss, errs) }
         i = term_at + term_len
     }
@@ -2250,6 +2296,84 @@ fn coll_charset_ok(coll: str) -> bool {
     charset_ok(cs)
 }
 
+// Snapshot-only charset allowance (Delta v5): a utf8mb3 or
+// latin1 table is named and skipped by Delta, not refused
+// here, because nothing is loaded from a snapshot stream.
+// Mask/values modes keep refusing: masking under those
+// charsets is not modelled. Other charsets (gbk, sjis, ...)
+// still refuse everywhere.
+fn snapshot_charset_ok(cs: str) -> bool {
+    charset_ok(cs.clone()) || cs == "utf8mb3" || cs == "latin1"
+}
+
+fn snapshot_coll_ok(coll: str) -> bool {
+    if coll_charset_ok(coll.clone()) { return true }
+    let b = std.bytes.of_str(coll)
+    let pre: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() && b[i] != 95 { pre.push(b[i]); i += 1 }
+    let cs = (try std.text.from_utf8(pre)).ok() ?? ""
+    cs == "utf8mb3" || cs == "latin1"
+}
+
+// True when a charset/collation pair is outside the modelled
+// set (the table must be skipped in a snapshot report).
+fn charset_unmodelled(cs: str, coll: str) -> bool {
+    (cs != "" && !charset_ok(cs.clone()))
+        || (coll != "" && !coll_charset_ok(coll.clone()))
+}
+
+// Any CHARSET/COLLATE value in a token range that is
+// unmodelled (column-level declarations included).
+fn stmt_charset_unmodelled(data: [u8], kinds: Vec<u64>,
+                           starts: Vec<u64>, ends: Vec<u64>,
+                           a: u64, b: u64) -> bool {
+    let j = a
+    while j < b {
+        if word_is(data, kinds, starts, ends, j, "COLLATE") {
+            let nx = next_m(kinds, j + 1, b)
+            if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                nx = next_m(kinds, nx + 1, b)
+            }
+            if nx < b && is_ident(kinds, nx) {
+                let coll = lower_str(ident_text(
+                    data, kinds, starts, ends, nx))
+                if charset_unmodelled("", coll) { return true }
+            }
+        } else if word_is(data, kinds, starts, ends, j,
+                          "CHARSET") {
+            let nx = next_m(kinds, j + 1, b)
+            if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                nx = next_m(kinds, nx + 1, b)
+            }
+            if nx < b && is_ident(kinds, nx) {
+                let cs = lower_str(ident_text(
+                    data, kinds, starts, ends, nx))
+                if charset_unmodelled(cs, "") { return true }
+            }
+        } else if word_is(data, kinds, starts, ends, j,
+                          "CHARACTER") {
+            let nx = next_m(kinds, j + 1, b)
+            if nx < b && word_is(data, kinds, starts, ends, nx,
+                                 "SET") {
+                nx = next_m(kinds, nx + 1, b)
+                if nx < b && sym_is(data, kinds, starts, nx, 61) {
+                    nx = next_m(kinds, nx + 1, b)
+                }
+                if nx < b && is_ident(kinds, nx) {
+                    let cs = lower_str(ident_text(
+                        data, kinds, starts, ends, nx))
+                    if charset_unmodelled(cs, "") {
+                        return true
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+    false
+}
+
 fn parse_u64_text(s: str) -> u64 {
     let b = std.bytes.of_str(s)
     let v: u64 = 0
@@ -2465,11 +2589,13 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                                   ends, a, b)
     let cs = if seg_cs != "" { seg_cs } else { table_cs.clone() }
     let coll = if seg_coll != "" { seg_coll } else { table_coll.clone() }
-    if cs != "" && !charset_ok(cs.clone()) {
+    if cs != "" && !charset_ok(cs.clone())
+        && !(ctx.snapshot && snapshot_charset_ok(cs.clone())) {
         return (false, starts[f],
                 "unsupported character set (closed)")
     }
-    if coll != "" && !coll_charset_ok(coll.clone()) {
+    if coll != "" && !coll_charset_ok(coll.clone())
+        && !(ctx.snapshot && snapshot_coll_ok(coll.clone())) {
         return (false, starts[f],
                 "unsupported collation character set (closed)")
     }
@@ -3814,7 +3940,8 @@ fn snap_fk_meta(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // else is table_options presence.
 fn snap_extras(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                ends: Vec<u64>, seg_starts: Vec<u64>,
-               seg_ends: Vec<u64>, close: u64, b: u64) -> str {
+               seg_ends: Vec<u64>, close: u64, b: u64,
+               bad_charset: bool) -> str {
     let has_check = false
     let has_generated = false
     let has_col_comment = false
@@ -3885,6 +4012,18 @@ fn snap_extras(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let has_partitioning = false
     let t = next_m(kinds, close + 1, b)
     while t < b {
+        if kinds[t] == T_COND {
+            // mysqldump /*!50100 PARTITION BY ... */ fragment:
+            // partitioning presence, contents not compared
+            let norm = cond_inner_norm(data, starts[t], ends[t])
+            if norm.starts_with("PARTITION") {
+                has_partitioning = true
+            } else {
+                has_table_options = true
+            }
+            t = next_m(kinds, t + 1, b)
+            continue
+        }
         if kinds[t] == T_WORD {
             if word_is(data, kinds, starts, ends, t, "ENGINE") {
                 let nx = next_m(kinds, t + 1, b)
@@ -3964,6 +4103,7 @@ fn snap_extras(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if has_table_options { out.push(",table_options") }
     if has_table_comment { out.push(",table_comment") }
     if has_partitioning { out.push(",partitioning") }
+    if bad_charset { out.push(",unsupported_charset") }
     out
 }
 
@@ -3972,7 +4112,8 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
                         seg_starts: Vec<u64>,
                         seg_ends: Vec<u64>, ctx: Ctx,
                         tidx: u64, fk_start: u64,
-                        close: u64, stmt_b: u64) -> str {
+                        close: u64, stmt_b: u64,
+                        bad_charset: bool) -> str {
     let line = "!schema\t"
     line.push(hex_of(std.bytes.of_str(
         map_db_out(ctx, ctx.tables[tidx].db.clone()))))
@@ -4084,7 +4225,7 @@ fn snapshot_schema_line(data: [u8], kinds: Vec<u64>,
     }
     line.push("\t")
     line.push(snap_extras(data, kinds, starts, ends, seg_starts,
-                          seg_ends, close, stmt_b))
+                          seg_ends, close, stmt_b, bad_charset))
     line
 }
 
@@ -4099,8 +4240,14 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     // itself a masked original).
     for t in a..b {
         if kinds[t] == T_COND {
-            return (false, starts[t],
-                    "conditional fragment in CREATE TABLE (closed)")
+            // snapshot: a mysqldump PARTITION fragment is
+            // presence only (Delta complete=false); other
+            // conditional fragments still refuse
+            let norm = cond_inner_norm(data, starts[t], ends[t])
+            if !(ctx.snapshot && norm.starts_with("PARTITION")) {
+                return (false, starts[t],
+                        "conditional fragment in CREATE TABLE (closed)")
+            }
         }
     }
     let pos = a
@@ -4173,11 +4320,15 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             }
         }
     }
-    if table_cs != "" && !charset_ok(table_cs.clone()) {
+    if table_cs != "" && !charset_ok(table_cs.clone())
+        && !(ctx.snapshot
+             && snapshot_charset_ok(table_cs.clone())) {
         return (false, starts[pos],
                 "unsupported table character set (closed)")
     }
-    if table_coll != "" && !coll_charset_ok(table_coll.clone()) {
+    if table_coll != "" && !coll_charset_ok(table_coll.clone())
+        && !(ctx.snapshot
+             && snapshot_coll_ok(table_coll.clone())) {
         return (false, starts[pos],
                 "unsupported table collation (closed)")
     }
@@ -4693,9 +4844,13 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         }
     }
     if ctx.snapshot {
+        let bad_charset = charset_unmodelled(
+                table_cs.clone(), table_coll.clone())
+            || stmt_charset_unmodelled(
+                data, kinds, starts, ends, a, b)
         ctx.snap_lines.push(snapshot_schema_line(
             data, kinds, starts, ends, seg_starts, seg_ends,
-            ctx, tidx, fk_start, close, b))
+            ctx, tidx, fk_start, close, b, bad_charset))
     }
     (true, 0, "")
 }
@@ -4814,7 +4969,17 @@ fn null_extra_needles(typ: str, orig: [u8], is_number: bool)
         && orig[0] == 48
         && (orig[1] == 120 || orig[1] == 88
             || orig[1] == 98 || orig[1] == 66) {
-        out.push(decode_hex_number(orig))
+        let dec = decode_hex_number(orig)
+        out.push(dec.clone())
+        // v13: the decoded bytes trimmed too (X'..' already
+        // reached this via the string path below)
+        let dlen = dec.len()
+        while dlen > 0 && dec[dlen - 1] == 32 { dlen -= 1 }
+        if dlen > 0 && dlen < dec.len() {
+            let dtrim: Vec<u8> = []
+            for k in 0..dlen { dtrim.push(dec[k]) }
+            out.push(dtrim)
+        }
     }
     let tlen = orig.len()
     while tlen > 0 && orig[tlen - 1] == 32 { tlen -= 1 }
@@ -4823,6 +4988,21 @@ fn null_extra_needles(typ: str, orig: [u8], is_number: bool)
         for k in 0..tlen { trimmed.push(orig[k]) }
         out.push(trimmed)
     }
+    out
+}
+
+// Trailing-space trimmed variant of an original (v13), or []
+// when there is nothing to trim or the trimmed form is under
+// the 4-byte searchable floor. Searched beside the original
+// for every action/collation: a kept copy without the padding
+// is still the same value to a reader, whatever the column
+// collation says about equality. The fake/norm is unchanged.
+fn trimmed_needle(orig: [u8]) -> Vec<u8> {
+    let tlen = orig.len()
+    while tlen > 0 && orig[tlen - 1] == 32 { tlen -= 1 }
+    if tlen == orig.len() || tlen < 4 { return [] }
+    let out: Vec<u8> = []
+    for k in 0..tlen { out.push(orig[k]) }
     out
 }
 
@@ -5409,6 +5589,148 @@ fn json_valid(b: [u8]) -> bool {
     ok && json_ws(b, i) == b.len()
 }
 
+fn push_utf8(mut out: Vec<u8>, cp: u64) {
+    if cp < 128 {
+        out.push(cp.to_u8())
+    } else if cp < 2048 {
+        out.push((192 + cp / 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else if cp < 65536 {
+        out.push((224 + cp / 4096).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    } else {
+        out.push((240 + cp / 262144).to_u8())
+        out.push((128 + (cp / 4096) % 64).to_u8())
+        out.push((128 + (cp / 64) % 64).to_u8())
+        out.push((128 + cp % 64).to_u8())
+    }
+}
+
+// Decoded JSON string values of a valid JSON document (v13),
+// only the strings that contain a backslash escape: an
+// escape-free string stands verbatim in the raw output with
+// quote boundaries, so the raw search already covers it.
+// Decoding distinguishes escape levels: "\\u201cAnna\\u201d"
+// decodes to curly quotes around Anna (boundary, refuses a
+// short original), "\\u0042Anna" decodes to the longer word
+// BAnna (no boundary, passes), "\\nAnna" is a newline before
+// Anna while "\\\\nAnna" is a literal backslash-n. Lone
+// surrogates decode to U+FFFD. Caller checks json_valid.
+fn json_decoded_strings(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 34 { i += 1; continue }
+        // one string starting at i
+        let cur: Vec<u8> = []
+        let has_esc = false
+        let j = i + 1
+        while j < b.len() && b[j] != 34 {
+            if b[j] == 92 && j + 1 < b.len() {
+                has_esc = true
+                let e = b[j + 1]
+                if e == 117 && j + 5 < b.len() {
+                    let cp = hex_val(b[j + 2]) * 4096
+                        + hex_val(b[j + 3]) * 256
+                        + hex_val(b[j + 4]) * 16
+                        + hex_val(b[j + 5])
+                    j += 6
+                    if cp >= 55296 && cp <= 56319
+                        && j + 5 < b.len() && b[j] == 92
+                        && b[j + 1] == 117 {
+                        let lo = hex_val(b[j + 2]) * 4096
+                            + hex_val(b[j + 3]) * 256
+                            + hex_val(b[j + 4]) * 16
+                            + hex_val(b[j + 5])
+                        if lo >= 56320 && lo <= 57343 {
+                            push_utf8(mut cur, 65536
+                                + (cp - 55296) * 1024
+                                + lo - 56320)
+                            j += 6
+                        } else {
+                            push_utf8(mut cur, 65533)
+                        }
+                    } else if cp >= 55296 && cp <= 57343 {
+                        push_utf8(mut cur, 65533)
+                    } else {
+                        push_utf8(mut cur, cp)
+                    }
+                } else {
+                    if e == 34 { cur.push(34) }
+                    else if e == 92 { cur.push(92) }
+                    else if e == 47 { cur.push(47) }
+                    else if e == 98 { cur.push(8) }
+                    else if e == 102 { cur.push(12) }
+                    else if e == 110 { cur.push(10) }
+                    else if e == 114 { cur.push(13) }
+                    else if e == 116 { cur.push(9) }
+                    else { cur.push(e) }
+                    j += 2
+                }
+            } else {
+                cur.push(b[j])
+                j += 1
+            }
+        }
+        if has_esc { out.push(cur) }
+        i = j + 1
+    }
+    out
+}
+
+// Decoded JSON strings to search for one kept value (v14).
+// A known JSON column (MySQL json, MariaDB longtext +
+// CHECK json_valid, both typ == "json" here) decodes any
+// valid JSON document, scalar included. A kept text column
+// decodes only when the whole value is a valid JSON object
+// or array (first non-whitespace byte { or [): JSON text
+// stored in TEXT on either server reaches the dump that
+// way, \\u escapes included. Anything else -- malformed
+// JSON, a JSON scalar in text, bare \\u escapes in text --
+// returns nothing here and keeps the raw/canonical search
+// result; that bound is stated in the README and in the
+// kept_text receipt warning. Member names and string values
+// are both returned (json_decoded_strings scans every
+// string), each as its own entry, so the decoded search
+// cannot match across a JSON value boundary and a scoped
+// leak-ok allowance judges each source independently.
+fn kept_json_strings(typ: str, b: [u8]) -> Vec<Vec<u8>> {
+    if typ == "json" {
+        if json_valid(b) { return json_decoded_strings(b) }
+        return []
+    }
+    if !is_text_type(typ) { return [] }
+    let i = json_ws(b, 0)
+    if i >= b.len() || (b[i] != 123 && b[i] != 91) { return [] }
+    if !json_valid(b) { return [] }
+    json_decoded_strings(b)
+}
+
+// First non-JSON-whitespace byte inside a plain (escape-free)
+// string token, or 0: lets the kept-value path skip decoding
+// a large plain kept text value that cannot be JSON text.
+// Plain means kept_decoded_value status 0 (no backslash, no
+// doubled quote inside), so the inner bytes stand raw
+// between the quotes; a closing quote ends the value.
+fn plain_literal_first_byte(tok: [u8]) -> u64 {
+    let q: u64 = 0
+    while q < tok.len() && tok[q] != 39 && tok[q] != 34 {
+        q += 1
+    }
+    if q >= tok.len() { return 0 }
+    let i = q + 1
+    while i < tok.len() {
+        let c = tok[i]
+        if c == tok[q] { return 0 }
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return c.to_u64()
+        }
+        i += 1
+    }
+    0
+}
+
 fn is_text_type(typ: str) -> bool {
     typ == "char" || typ == "varchar" || typ == "text"
         || typ == "tinytext" || typ == "mediumtext"
@@ -5830,11 +6152,42 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     "undecodable kept value (closed)")
             }
             if kstatus == 1 {
-                ctx.kept_decoded.push(kdec)
+                ctx.kept_decoded.push(kdec.clone())
                 ctx.kept_decoded_tags.push(
                     if ctx.pols[pi].leak_ok_srcs.len() > 0 {
                         pi + 1
                     } else { 0 })
+            }
+            if vk == 0 && is_text_type(ctx.cols[cidx].typ) {
+                // v13/v14: decode the JSON layer of a kept
+                // JSON column, and of a kept text value that
+                // is a whole valid JSON object/array; escaped
+                // member names and string values are searched
+                // as their decoded values, one entry each
+                // (see kept_json_strings). A plain literal
+                // that cannot start JSON text is not decoded
+                // just to check.
+                let fb = plain_literal_first_byte(
+                    data[starts[vt]..ends[vt]])
+                if kstatus == 1
+                    || ctx.cols[cidx].typ == "json"
+                    || fb == 123 || fb == 91 {
+                    let jbytes = if kstatus == 1 { kdec.clone() }
+                        else {
+                            let (_okj, decj) =
+                                decode_string_token(
+                                    data, starts[vt], ends[vt])
+                            decj
+                        }
+                    let strs = kept_json_strings(
+                        ctx.cols[cidx].typ.clone(), jbytes)
+                    for si in 0..strs.len() {
+                        ctx.kept_decoded.push(strs[si].clone())
+                        ctx.kept_decoded_tags.push(
+                            if ctx.pols[pi].leak_ok_srcs.len()
+                                > 0 { pi + 1 } else { 0 })
+                    }
+                }
             }
         }
         if ctx.pols[pi].leak_ok
@@ -6251,6 +6604,83 @@ fn analyze_insert(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // Analyse one statement in values/mask mode. Closed subset of the
 // parser whitelist: triggers/views/routines/events, DELIMITER,
 // arbitrary SET/ALTER and body literals refuse.
+// Snapshot skip line for a named non-table object (view /
+// trigger): Delta reports it by name, complete=false, and
+// counts the good tables. Nothing of the definition is
+// emitted, so body literals cannot leak through it.
+fn emit_skip_line(mut ctx: Ctx, db: str, name: str,
+                  reason: str) {
+    let line = "!skip\t"
+    line.push(hex_of(std.bytes.of_str(
+        map_db_out(ctx, db.clone()))))
+    line.push("\t")
+    line.push(hex_of(std.bytes.of_str(name.clone())))
+    line.push("\t")
+    line.push(reason.clone())
+    ctx.snap_lines.push(line)
+}
+
+// View name inside a mysqldump /*!50001 VIEW `v` AS ... */
+// fragment. Returns (db_or_empty, name_or_empty).
+fn cond_view_name(data: [u8], s: u64, e: u64) -> (str, str) {
+    let i = s
+    while i + 4 <= e {
+        if upper(data[i]) == 86 && upper(data[i + 1]) == 73
+            && upper(data[i + 2]) == 69
+            && upper(data[i + 3]) == 87
+            && (i == s || !is_word_char(data[i - 1]))
+            && (i + 4 >= e || !is_word_char(data[i + 4])) {
+            let p = i + 4
+            while p < e && is_ws(data[p]) { p += 1 }
+            // one ident, optionally qualified db.name
+            let first = ""
+            let second = ""
+            let part: u64 = 0
+            while part < 2 {
+                let name_b: Vec<u8> = []
+                if p < e && data[p] == 96 {
+                    p += 1
+                    while p < e {
+                        if data[p] == 96 {
+                            if p + 1 < e && data[p + 1] == 96 {
+                                name_b.push(96)
+                                p += 2
+                            } else {
+                                p += 1
+                                break
+                            }
+                        } else {
+                            name_b.push(data[p])
+                            p += 1
+                        }
+                    }
+                } else {
+                    while p < e && (is_word_char(data[p])
+                                    || data[p] == 36) {
+                        name_b.push(data[p])
+                        p += 1
+                    }
+                }
+                let nm = (try std.text.from_utf8(name_b)).ok()
+                    ?? ""
+                if part == 0 { first = nm } else { second = nm }
+                while p < e && is_ws(data[p]) { p += 1 }
+                if part == 0 && p < e && data[p] == 46 {
+                    p += 1
+                    while p < e && is_ws(data[p]) { p += 1 }
+                    part += 1
+                    continue
+                }
+                break
+            }
+            if second != "" { return (first, second) }
+            return ("", first)
+        }
+        i += 1
+    }
+    ("", "")
+}
+
 fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                      ends: Vec<u64>, a: u64, b: u64, mut ctx: Ctx)
         -> (bool, u64, str) {
@@ -6263,16 +6693,49 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if first >= b { return (true, 0, "") }
     if kinds[first] == T_COND {
         let pos = first
+        let view_db = ""
+        let view_name = ""
         while pos < b {
             if kinds[pos] != T_COND {
                 return (false, starts[pos],
                         "tokens after /*! */ fragment (closed)")
             }
             if !cond_allowed(data, starts[pos], ends[pos]) {
+                if ctx.snapshot {
+                    // mysqldump view definition fragments
+                    // (CREATE ALGORITHM / DEFINER / VIEW):
+                    // name the view as skipped, emit nothing
+                    // of the definition
+                    let norm = cond_inner_norm(
+                        data, starts[pos], ends[pos])
+                    if norm.starts_with("VIEW")
+                        || norm.starts_with("CREATEALGORITHM")
+                        || norm.starts_with("DEFINER") {
+                        let (vdb, vname) = cond_view_name(
+                            data, starts[pos], ends[pos])
+                        if vname != "" {
+                            view_db = vdb
+                            view_name = vname
+                        }
+                        pos = next_m(kinds, pos + 1, b)
+                        continue
+                    }
+                }
                 return (false, starts[pos],
                         "conditional view/routine/SET fragment (closed)")
             }
             pos = next_m(kinds, pos + 1, b)
+        }
+        if view_name != "" {
+            let db = view_db
+            if db == "" {
+                if !ctx.has_db {
+                    return (false, starts[first],
+                            "CREATE VIEW with no current database (closed; use USE or --db)")
+                }
+                db = ctx.cur_db.clone()
+            }
+            emit_skip_line(mut ctx, db, view_name, "view")
         }
         return (true, 0, "")
     }
@@ -6335,16 +6798,27 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     || contains_upper(std.bytes.of_str(norm_all), 0,
                                       norm_all.len(), "ASCII")
                     || contains_upper(std.bytes.of_str(norm_all), 0,
-                                      norm_all.len(), "BINARY")) {
+                                      norm_all.len(), "BINARY")
+                    || (ctx.snapshot
+                        && (contains_upper(
+                                std.bytes.of_str(norm_all), 0,
+                                norm_all.len(), "LATIN1")
+                            || contains_upper(
+                                std.bytes.of_str(norm_all), 0,
+                                norm_all.len(), "UTF8MB3")))) {
                     return (false, starts[first],
                             "unsupported database character set (closed)")
                 }
             }
-            if cs != "" && !charset_ok(cs.clone()) {
+            if cs != "" && !charset_ok(cs.clone())
+                && !(ctx.snapshot
+                     && snapshot_charset_ok(cs.clone())) {
                 return (false, starts[first],
                         "unsupported database character set (closed)")
             }
-            if coll != "" && !coll_charset_ok(coll.clone()) {
+            if coll != "" && !coll_charset_ok(coll.clone())
+                && !(ctx.snapshot
+                     && snapshot_coll_ok(coll.clone())) {
                 return (false, starts[first],
                         "unsupported database collation (closed)")
             }
@@ -6393,6 +6867,16 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     norm_all.len(), "UTF8MB4") {
                 dcs = "utf8mb4"
             }
+            if dcs == "" && ctx.snapshot && contains_upper(
+                    std.bytes.of_str(norm_all.clone()), 0,
+                    norm_all.len(), "UTF8MB3") {
+                dcs = "utf8mb3"
+            }
+            if dcs == "" && ctx.snapshot && contains_upper(
+                    std.bytes.of_str(norm_all.clone()), 0,
+                    norm_all.len(), "LATIN1") {
+                dcs = "latin1"
+            }
             if dbname != "" && (dcs != "" || dcoll != "") {
                 let replaced = false
                 for di in 0..ctx.db_names.len() {
@@ -6408,6 +6892,44 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     ctx.db_coll.push(dcoll)
                 }
             }
+            return (true, 0, "")
+        }
+        if ctx.snapshot && (obj == "VIEW" || obj == "TRIGGER") {
+            // named and skipped: the definition is not
+            // compared and nothing of it is emitted
+            let pos = first
+            while pos < b && !word_is(data, kinds, starts, ends,
+                                      pos, obj.clone()) {
+                pos = next_m(kinds, pos + 1, b)
+            }
+            pos = next_m(kinds, pos + 1, b)
+            if pos < b && word_is(data, kinds, starts, ends,
+                                  pos, "IF") {
+                let p1 = next_m(kinds, pos + 1, b)
+                let p2 = next_m(kinds, p1 + 1, b)
+                if p1 < b && word_is(data, kinds, starts, ends,
+                                     p1, "NOT")
+                    && p2 < b && word_is(data, kinds, starts,
+                                         ends, p2, "EXISTS") {
+                    pos = next_m(kinds, p2 + 1, b)
+                }
+            }
+            let (okn, qdb, oname, _after) = parse_qname_text(
+                data, kinds, starts, ends, pos, b)
+            if !okn {
+                return (false, starts[pos],
+                        "CREATE VIEW/TRIGGER without name (closed)")
+            }
+            let db = qdb
+            if db == "" {
+                if !ctx.has_db {
+                    return (false, starts[pos],
+                            "CREATE VIEW/TRIGGER with no current database (closed; use USE or --db)")
+                }
+                db = ctx.cur_db.clone()
+            }
+            emit_skip_line(mut ctx, db, oname,
+                           lower_str(obj.clone()))
             return (true, 0, "")
         }
         return (false, starts[first],
@@ -6430,6 +6952,13 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if word_is(data, kinds, starts, ends, first, "DROP") {
         let obj = object_keyword(data, kinds, starts, ends, first, b)
         if obj != "TABLE" {
+            if ctx.snapshot
+                && (obj == "VIEW" || obj == "TRIGGER") {
+                // mysqldump drops before recreating; the
+                // CREATE emits the skip, a lone DROP is not
+                // a present object
+                return (true, 0, "")
+            }
             return (false, starts[first],
                     "DROP of view/trigger/routine/event (closed)")
         }
@@ -6615,8 +7144,37 @@ fn analyze(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         let first = next_m(kinds, i, nt)
         if first >= nt { break }
         if word_is(data, kinds, starts, ends, first, "DELIMITER") {
-            return (false, starts[first],
-                    "DELIMITER (trigger/routine/event) in mask/values mode (closed)")
+            if !ctx.snapshot {
+                return (false, starts[first],
+                        "DELIMITER (trigger/routine/event) in mask/values mode (closed)")
+            }
+            // snapshot: directive wraps a trigger, which is
+            // named as skipped; parse it like validate()
+            let nd: Vec<u8> = []
+            let j = first + 1
+            let done = false
+            while j < nt && !done {
+                if kinds[j] == T_WS {
+                    for k in starts[j]..ends[j] {
+                        if data[k] == 10 { done = true }
+                    }
+                    j += 1
+                    if done { break }
+                } else if kinds[j] == T_SYMBOL {
+                    nd.push(data[starts[j]])
+                    j += 1
+                } else {
+                    return (false, starts[j],
+                            "bad DELIMITER directive (closed)")
+                }
+            }
+            if nd.len() == 0 || nd.len() > 16 {
+                return (false, starts[first],
+                        "DELIMITER with no/too-long delimiter (closed)")
+            }
+            delim = nd
+            i = j
+            continue
         }
         let depth: i64 = 0
         let j = first
@@ -6863,18 +7421,37 @@ fn is_word_byte(b: u8) -> bool {
 }
 
 fn boundary_ok_mem(hay: [u8], start: u64, end: u64) -> bool {
+    // No preceding-escape exception (v13): a literal backslash
+    // + n before the match is two word-ish bytes, not
+    // whitespace. Real escapes are handled by decoding the
+    // kept value (SQL literal, then JSON strings for a kept
+    // JSON column), where an actual newline/quote byte is
+    // the boundary and \u0042Anna stays one longer word.
     if start > 0 && is_word_byte(hay[start - 1]) {
-        // ...but a JSON/SQL escape for whitespace directly
-        // before the match is a boundary, not a word byte:
-        // "a\nRose" / "a\tRose" in a kept JSON value (the
-        // dump form doubles the backslash, which still ends
-        // in the same two bytes) is the short original
-        // standing after whitespace (v12)
-        let esc_ws = start >= 2 && hay[start - 2] == 92
-            && (hay[start - 1] == 110 || hay[start - 1] == 116)
-        if !esc_ws { return false }
+        return false
     }
     if end < hay.len() && is_word_byte(hay[end]) { return false }
+    // A following JSON \uXXXX escape decoding to a word byte
+    // continues the word (Anna\u0042 is AnnaB in the decoded
+    // JSON string, v13); the raw backslash alone would look
+    // like a boundary. Other escapes decode to non-word
+    // bytes, so the raw boundary stands for them.
+    // (single backslash in a comment/decoded value, doubled
+    // in the SQL dump form of a JSON string)
+    let esc_at = if end + 1 < hay.len() && hay[end] == 92
+        && hay[end + 1] == 92 { end + 1 } else { end }
+    if esc_at + 5 < hay.len() && hay[esc_at] == 92
+        && hay[esc_at + 1] == 117
+        && is_hex(hay[esc_at + 2]) && is_hex(hay[esc_at + 3])
+        && is_hex(hay[esc_at + 4]) && is_hex(hay[esc_at + 5]) {
+        let cp = hex_val(hay[esc_at + 2]) * 4096
+            + hex_val(hay[esc_at + 3]) * 256
+            + hex_val(hay[esc_at + 4]) * 16
+            + hex_val(hay[esc_at + 5])
+        if cp < 128 && is_word_byte(cp.to_u8()) {
+            return false
+        }
+    }
     true
 }
 
@@ -6899,14 +7476,21 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
     let needles: Vec<Vec<u8>> = []
     let pis: Vec<u64> = []
     for ni in 0..needles0.len() {
+        // v13: the trailing-space trimmed form is an extra
+        // needle for every action/collation, with its own
+        // canonical escaped forms
+        let variants: Vec<Vec<u8>> = [needles0[ni].clone()]
+        let trimmed = trimmed_needle(needles0[ni])
+        if trimmed.len() > 0 { variants.push(trimmed) }
+        for vi in 0..variants.len() {
         let seen_hashes: Vec<Vec<u8>> = []
-        seen_hashes.push(lower_hash_of(needles0[ni]))
-        needles.push(needles0[ni].clone())
+        seen_hashes.push(lower_hash_of(variants[vi]))
+        needles.push(variants[vi].clone())
         pis.push(if ni < pis0.len() { pis0[ni] } else { 0 })
         let modes = if decoded { [] }
-                    else { needle_form_modes(needles0[ni]) }
+                    else { needle_form_modes(variants[vi]) }
         for mi in 0..modes.len() {
-            let form = needle_escape_form(needles0[ni], modes[mi])
+            let form = needle_escape_form(variants[vi], modes[mi])
             if form.len() < 4 { continue }
             let h = lower_hash_of(form)
             let dup = false
@@ -6917,6 +7501,7 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
             seen_hashes.push(h)
             needles.push(form)
             pis.push(if ni < pis0.len() { pis0[ni] } else { 0 })
+        }
         }
     }
     for group in 0..5 {
@@ -7057,6 +7642,7 @@ fn policy_summary(ctx: Ctx) -> str {
         summary.push("leak_search short4-7=word-boundary")
         summary.push(" long8+=substring spans=replacement+leak-ok")
         summary.push(" decoded-kept=transformed-values raw-needles")
+        summary.push(" bloom<=16MiB/filter")
         summary.push(" sources=mask+marker+null+fixed")
         summary.push(" too_short_not_searched=counted per column\n")
     }
@@ -7168,7 +7754,12 @@ fn policy_summary(ctx: Ctx) -> str {
             summary.push(" (part of a masked/nulled/fixed")
             summary.push(" value in this kept column is not")
             summary.push(" caught; mask/null free text if")
-            summary.push(" parts matter)\n")
+            summary.push(" parts matter; JSON text is")
+            summary.push(" decoded only when the whole kept")
+            summary.push(" value is a valid JSON object/array")
+            summary.push(" or the column is a known JSON")
+            summary.push(" column, otherwise raw/canonical")
+            summary.push(" search only)\n")
         }
     }
     for di in 0..ctx.dom_names.len() {
@@ -8263,7 +8854,7 @@ struct Pipe {
     // checked at checkpoints; disk_base is live bytes outside the
     // writers a checkpoint is summing (conservative estimate)
     disk_budget: u64, disk_estimate: u64, disk_peak: u64,
-    disk_base: u64, disk_tick: u64,
+    disk_base: u64, disk_tick: u64, temp_path: str,
     snapshot: bool, snap_records: u64
 }
 
@@ -8490,13 +9081,16 @@ fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64,
         }
     }
     if orig.len() > 65536 {
-        let live = pipe.disk_base + spill_live(pipe.needle_w)
-            + spill_live(pipe.short_w)
-            + spill_live(pipe.pseudo_w)
-            + spill_live(pipe.raw_w)
-            + spill_live(pipe.raw_short_w)
-            + spill_live(pipe.kept_w)
-        if !disk_reserve(mut pipe, live, orig.len() + 18) {
+        // v13: disk_base already counts every registered
+        // spill file (disk_observe_files stats them all);
+        // adding the writers again double-counted them.
+        // Refresh from disk, then reserve against that.
+        if !disk_observe_files(mut pipe,
+                               pipe.temp_path.clone()) {
+            return false
+        }
+        if !disk_reserve(mut pipe, pipe.disk_base,
+                         orig.len() + 18) {
             return false
         }
     }
@@ -8593,7 +9187,13 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
         return false
     }
     let modes = needle_form_modes(orig)
-    if modes.len() == 0 { return true }
+    if modes.len() == 0 {
+        let trimmed0 = trimmed_needle(orig)
+        if trimmed0.len() > 0 {
+            return stage_needle(mut pipe, trimmed0, pi)
+        }
+        return true
+    }
     let seen_hashes: Vec<Vec<u8>> = []
     seen_hashes.push(lower_hash_of(orig))
     for mi in 0..modes.len() {
@@ -8610,17 +9210,36 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
             return false
         }
     }
+    // v13: trailing-space trimmed form as an extra needle
+    // for every action/collation (its own escaped forms and
+    // raw-set staging come from the recursive call; the
+    // trimmed form has no trailing space, so it ends there)
+    let trimmed = trimmed_needle(orig)
+    if trimmed.len() > 0
+        && !stage_needle(mut pipe, trimmed, pi) {
+        return false
+    }
     true
 }
 
 // Adaptive Bloom size (Dots seq 804): ~10 bits per needle at
 // the worst-case count the spill file could hold (min record
-// 22 bytes), floored at 64 KiB, capped at the old fixed
-// 12 MiB. 1M phones: ~1.7 MiB instead of 12 MiB.
+// 22 bytes), floored at 64 KiB, capped at 16 MiB per filter
+// (v14; v13 grew uncapped with the needle file, ~1/17 of the
+// needle spill per filter, two filters on the long-needle
+// join). The cap bounds Bloom memory at 32 MiB on that join
+// instead of trading the <50 MiB RSS target away silently
+// as originals grow; past the cap the filter saturates and
+// false positives cost candidate spill/time (disk-budget
+// counted, refuses closed past it), never correctness --
+// exact verification decides every candidate. 1M phones:
+// ~1.7 MiB; the cap binds only past ~272 MiB of needle spill
+// per filter.
+const BLOOM_MAX_BYTES: u64 = 16777216 // 16 MiB per filter
 fn bloom_bytes_for(file_bytes: u64) -> u64 {
     let want = file_bytes / 17
     if want < 65536 { return 65536 }
-    if want > 12582912 { return 12582912 }
+    if want > BLOOM_MAX_BYTES { return BLOOM_MAX_BYTES }
     want
 }
 
@@ -8777,13 +9396,13 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
         tick += 1
         if tick >= 8192 {
             tick = 0
-            if !disk_observe(mut pipe, pipe.disk_base
-                             + spill_live(pipe.needle_w)
-                             + spill_live(pipe.short_w)
-                             + spill_live(pipe.pseudo_w)
-                             + spill_live(pipe.raw_w)
-                             + spill_live(pipe.raw_short_w)
-                             + spill_live(pipe.kept_w)) {
+            // v13: disk_base already includes these writers
+            // (disk_observe_files stats every registered
+            // file); summing them again double-counted and
+            // clean 1.1-1.4M-row dumps refused on budget.
+            // Observe the files themselves instead.
+            if !disk_observe_files(mut pipe,
+                                   pipe.temp_path.clone()) {
                 ok = false
                 break
             }
@@ -9030,21 +9649,10 @@ fn boundary_ok_file(fd: std.os.Fd, start: u64, end: u64,
                                           mut buf)? }
                 catch { std.sys.IoError { .. } => 0 }
         if n == 1 && is_word_byte(buf.view_of()[0]) {
-            // a JSON/SQL whitespace escape (\n, \t) directly
-            // before the match is a boundary (v12, as in
-            // boundary_ok_mem)
-            let esc_ws = false
-            if start >= 2
-                && (buf.view_of()[0] == 110
-                    || buf.view_of()[0] == 116) {
-                buf.clear()
-                let n2 = try {
-                    std.sys.Fs.read_at(fd, start - 2, 1,
-                                       mut buf)?
-                } catch { std.sys.IoError { .. } => 0 }
-                esc_ws = n2 == 1 && buf.view_of()[0] == 92
-            }
-            if !esc_ws { return false }
+            // no preceding-escape exception (v13, as in
+            // boundary_ok_mem): decoded kept values carry
+            // the real boundary byte
+            return false
         }
         buf.clear()
     }
@@ -9053,6 +9661,32 @@ fn boundary_ok_file(fd: std.os.Fd, start: u64, end: u64,
                 catch { std.sys.IoError { .. } => 0 }
         if n == 1 && is_word_byte(buf.view_of()[0]) {
             return false
+        }
+        // following JSON \uXXXX decoding to a word byte
+        // continues the word (Anna\u0042 = AnnaB, v13, as in
+        // boundary_ok_mem)
+        if n == 1 && buf.view_of()[0] == 92
+            && end + 6 < file_len {
+            buf.clear()
+            let n2 = try {
+                std.sys.Fs.read_at(fd, end + 1, 6, mut buf)?
+            } catch { std.sys.IoError { .. } => 0 }
+            if n2 == 6 {
+                let v = buf.view_of()
+                // single or doubled (SQL dump form) backslash
+                let o = if v[0] == 92 { 1 } else { 0 }
+                if v[o] == 117 && is_hex(v[o + 1])
+                    && is_hex(v[o + 2]) && is_hex(v[o + 3])
+                    && is_hex(v[o + 4]) {
+                    let cp = hex_val(v[o + 1]) * 4096
+                        + hex_val(v[o + 2]) * 256
+                        + hex_val(v[o + 3]) * 16
+                        + hex_val(v[o + 4])
+                    if cp < 128 && is_word_byte(cp.to_u8()) {
+                        return false
+                    }
+                }
+            }
         }
     }
     true
@@ -9365,7 +9999,7 @@ fn lower_hash_of(bytes: [u8]) -> Vec<u8> {
 // of each candidate against the needles in its partition,
 // with span skipping, the short-needle boundary rule, and
 // column+count attribution. Bloom size is adaptive
-// (bloom_bytes_for), capped at 12 MiB.
+// (bloom_bytes_for), capped at 16 MiB per filter (v14).
 @overflow(wrap)
 fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                    out_path: str, prefix_len: u64) -> bool
@@ -10493,16 +11127,41 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 return pipe_fail(mut pipe, vpos,
                     "undecodable kept value (closed)")
             }
-            if kstatus == 1 {
+            let kept_vals: Vec<Vec<u8>> = []
+            if kstatus == 1 { kept_vals.push(kdec.clone()) }
+            if vkind == 0 && is_text_type(plan.typ) {
+                // v13/v14: decode the JSON layer of a kept
+                // JSON column, and of a kept text value that
+                // is a whole valid JSON object/array (escaped
+                // member names and string values, one entry
+                // each; see kept_json_strings)
+                let fb = plain_literal_first_byte(vbytes)
+                if kstatus == 1 || plan.typ == "json"
+                    || fb == 123 || fb == 91 {
+                    let jbytes = if kstatus == 1 { kdec.clone() }
+                        else {
+                            let (_okj, decj) =
+                                decode_string_token(
+                                    vbytes, 0, vbytes.len())
+                            decj
+                        }
+                    let strs = kept_json_strings(
+                        plan.typ.clone(), jbytes)
+                    for si in 0..strs.len() {
+                        kept_vals.push(strs[si].clone())
+                    }
+                }
+            }
+            for kvi in 0..kept_vals.len() {
                 let rec: Vec<u8> = []
                 push_u64le(mut rec, pipe.kept_bytes
                            + pipe.kept_values)
-                push_u64le(mut rec, kdec.len())
+                push_u64le(mut rec, kept_vals[kvi].len())
                 push_u64le(mut rec,
                            if plan.leak_scoped { pi + 1 }
                            else { 0 })
                 spill_write(mut pipe.kept_span_w, rec)
-                spill_write(mut pipe.kept_w, kdec)
+                spill_write(mut pipe.kept_w, kept_vals[kvi])
                 let sep: [u8; 1] = [0]
                 spill_write(mut pipe.kept_w, sep[0..1])
                 if pipe.kept_w.failed
@@ -10511,7 +11170,7 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                         "cannot write spill file (closed)")
                 }
                 pipe.kept_values += 1
-                pipe.kept_bytes += kdec.len()
+                pipe.kept_bytes += kept_vals[kvi].len()
             }
         }
         if plan.action == 0 && vkind != 2
@@ -10912,7 +11571,7 @@ fn process_buffered(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     let term = std.bytes.Bytes.into_vec(move stmt.term)
     let (okv, posv, errv) = validate_statement(
         data, stmt.kinds, stmt.starts, stmt.ends, 0, stmt.kinds.len(),
-        mut pipe.stats)
+        mut pipe.stats, pipe.snapshot)
     if !okv {
         return pipe_fail(mut pipe, stmt.base + posv, errv)
     }
@@ -11148,7 +11807,7 @@ fn process_set_insert(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     let term = std.bytes.Bytes.into_vec(move stmt.term)
     let (okv, posv, errv) = validate_statement(
         data, stmt.kinds, stmt.starts, stmt.ends, 0, stmt.kinds.len(),
-        mut pipe.stats)
+        mut pipe.stats, false)
     if !okv {
         return pipe_fail(mut pipe, stmt.base + posv, errv)
     }
@@ -11567,7 +12226,8 @@ fn stream_insert(mut pipe: Pipe, mut ctx: Ctx, fd_in: std.os.Fd,
             }
             if tail.kinds[t] == T_COND {
                 let (okc, posc, errc) = check_cond(
-                    data, tail.starts, tail.ends, t, mut pipe.stats)
+                    data, tail.starts, tail.ends, t, mut pipe.stats,
+                    false)
                 if !okc {
                     return pipe_fail(mut pipe, tail.base + posc, errc)
                 }
@@ -11630,7 +12290,8 @@ fn stream_statements(mut pipe: Pipe, mut ctx: Ctx, fd_in: std.os.Fd,
             }
         }
         if reader_word_is(r, 0, "DELIMITER") {
-            if pipe.mode == 2 || pipe.mode == 3 {
+            if (pipe.mode == 2 && !pipe.snapshot)
+                || pipe.mode == 3 {
                 return pipe_fail(mut pipe, reader_abs_start(r, 0),
                     "DELIMITER (trigger/routine/event) in mask/values mode (closed)")
             }
@@ -11784,8 +12445,8 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         // second search, the second (raw-only) originals
         // needle set beside the raw+escaped set, and the
         // 24-byte span record per replaced / leak-ok /
-        // decoded-kept value -- together up to ~3x input on
-        // short-value rows, tapering to a 192 MiB cap, and
+        // decoded-kept value -- together 3x input, uncapped
+        // (v13; the 192 MiB cap refused clean ~4M-row dumps),
         // only when the policy has both keep and non-keep
         // columns (no kept values, no decoded/second set).
         // Per-source needle duplication (the same original
@@ -11808,9 +12469,11 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
             + (if 6 * in_size < 201326592 { 6 * in_size }
                else { 201326592 })
         if has_keep && has_nonkeep {
-            est += if 3 * in_size < 201326592 {
-                3 * in_size
-            } else { 201326592 }
+            // v13: uncapped -- decoded kept values, the
+            // second needle set and span records scale with
+            // input; the 192 MiB cap made clean ~4M-row
+            // dumps refuse on the default budget
+            est += 3 * in_size
         }
         if has_scoped {
             est += if 2 * in_size < 134217728 {
@@ -12017,6 +12680,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         span_w: spill_new(""), span_count: 0,
         disk_budget: disk_budget, disk_estimate: disk_estimate,
         disk_peak: 0, disk_base: 0, disk_tick: 0,
+        temp_path: temp_path.clone(),
         snapshot: snapshot, snap_records: 0
     }
     if mode == 3 && key != "" {
@@ -12391,14 +13055,14 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("policy: keep [leak-ok | leak-ok=`db`.`table`.`column` ...] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
-    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML/JSON-inner mixed encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
+    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, JSON text in a kept text column is decoded only as a whole valid JSON object/array (member names and string values; malformed JSON and bare \\u escapes in text stay raw/canonical only), non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
     std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); bare leak-ok switches the search off for that whole kept column, leak-ok=`db`.`table`.`column` scopes it to that one source column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")
     std.sys.Stdio.eprintln("leak-ok names one kept column whose values may contain a masked original; scoped leak-ok= allows only that source column's originals there, other sources still refuse; keep-meta lets COMMENT/enum metadata on a masked column pass")
     std.sys.Stdio.eprintln("plain IN.sql OUT.sql refuses: use --copy for an identical unmasked copy or --mask POLICY to mask; the receipt lists every kept text column (whole-value leak search only, parts of masked values are not caught)")
     std.sys.Stdio.eprintln("collation migration: compare receipt norm classes; migrating collation can merge/split groups, joins not guaranteed preserved")
-    std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom <=12MiB adaptive (two filters on the long-needle join); beyond a cap the run refuses")
+    std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom adaptive capped at 16MiB per filter (two filters on the long-needle join, so Bloom memory <=32MiB; past the cap false positives cost candidate spill/time, never correctness); beyond a cap the run refuses")
     std.sys.Stdio.eprintln("BLOOD_MASK_DEBUG_RSS=1 prints phase VmHWM to stderr (memory breakdown)")
 }
 

@@ -499,7 +499,7 @@ test "v7 leak boundary, bloom sizing" {
     assert bloom_bytes_for(0) == 65536
     assert bloom_bytes_for(29000000) > 1000000
         && bloom_bytes_for(29000000) < 2000000
-    assert bloom_bytes_for(10000000000) == 12582912
+    assert bloom_bytes_for(10000000000) == 16777216 // v14 cap
     // prefix keys
     assert prefix_key(std.bytes.of_str("Rose"), 4)
         == prefix_key(std.bytes.of_str("rose"), 4)
@@ -618,12 +618,13 @@ test "v12 suffix terminals, slash form, null extras, note verbosity" {
     assert bytes_eq(
         needle_escape_form(std.bytes.of_str("path/to"), 24),
         std.bytes.of_str("path\\\\/to"))
-    // short original after a JSON \n / \t escape: boundary;
-    // after a plain word byte: not
+    // v13: no preceding-escape boundary exception -- a
+    // literal backslash+n before the match is not whitespace;
+    // real escapes are decoded in kept values instead
     let jn = std.bytes.of_str("a\\nRose")
-    assert boundary_ok_mem(jn, 3, 7)
+    assert !boundary_ok_mem(jn, 3, 7)
     let jt = std.bytes.of_str("a\\tRose")
-    assert boundary_ok_mem(jt, 3, 7)
+    assert !boundary_ok_mem(jt, 3, 7)
     let jw = std.bytes.of_str("anRose")
     assert !boundary_ok_mem(jw, 2, 6)
     // binary null from 0x: decoded bytes are an extra needle;
@@ -656,4 +657,127 @@ test "v12 suffix terminals, slash form, null extras, note verbosity" {
     let nv4 = std.bytes.of_str(
         "/*!100616 SET NOTE_VERBOSITY=@OLD_NOTE_VERBOSITY */")
     assert !is_note_verbosity_cond(nv4, 0, nv4.len())
+}
+
+test "v13 trimmed needle, json decoded strings, null 0x trim" {
+    assert bytes_eq(trimmed_needle(
+        std.bytes.of_str("Bob Example ")),
+        std.bytes.of_str("Bob Example"))
+    assert trimmed_needle(
+        std.bytes.of_str("Bob Example")).len() == 0
+    assert trimmed_needle(std.bytes.of_str("Bob ")).len() == 0
+    // nulled binary 0x.. with trailing space: decoded and
+    // decoded-trimmed are both extra needles
+    let ex = null_extra_needles("varbinary",
+        std.bytes.of_str(
+            "0x426f62204578616d706c6520"), true)
+    assert ex.len() == 2
+        && bytes_eq(ex[0],
+            std.bytes.of_str("Bob Example "))
+        && bytes_eq(ex[1],
+            std.bytes.of_str("Bob Example"))
+    // JSON layer decoding distinguishes escape levels
+    let q = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\u201cAnna\\u201d\"}"))
+    assert q.len() == 1 && q[0].len() == 10
+        && q[0][0] == 226 && q[0][3] == 65
+    let b = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\u0042Anna\"}"))
+    assert b.len() == 1
+        && bytes_eq(b[0], std.bytes.of_str("BAnna"))
+    let nl = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\nAnna\"}"))
+    assert nl.len() == 1 && nl[0][0] == 10
+        && nl[0].len() == 5
+    let lit = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\\\nAnna\"}"))
+    assert lit.len() == 1
+        && bytes_eq(lit[0],
+            std.bytes.of_str("\\nAnna"))
+    let cr = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\rAnna\"}"))
+    assert cr.len() == 1 && cr[0][0] == 13
+    // following \uXXXX word char continues the word;
+    // \u201d (curly quote) is a boundary
+    let ua = std.bytes.of_str("Anna\\u0042")
+    assert !boundary_ok_mem(ua, 0, 4)
+    let ud = std.bytes.of_str("Anna\\\\u0042")
+    assert !boundary_ok_mem(ud, 0, 4)
+    let uq = std.bytes.of_str("Anna\\u201d")
+    assert boundary_ok_mem(uq, 0, 4)
+    // escape-free strings are not returned (raw search covers)
+    assert json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"Anna\"}")).len() == 0
+    // surrogate pair decodes to one codepoint
+    let sp = json_decoded_strings(std.bytes.of_str(
+        "{\"t\":\"\\ud83d\\ude00Anna\"}"))
+    assert sp.len() == 1 && sp[0].len() == 8
+        && sp[0][0] == 240
+}
+
+test "v14 json member names, kept text json, bloom cap" {
+    // member name decoded as well as string values
+    let m = kept_json_strings("json", std.bytes.of_str(
+        "{\"\\u0041nna\":1}"))
+    assert m.len() == 1
+        && bytes_eq(m[0], std.bytes.of_str("Anna"))
+    // duplicate member names: both entries, searched separately
+    let dup = kept_json_strings("longtext", std.bytes.of_str(
+        "{\"\\u0041nna\":1,\"\\u0041nna\":2}"))
+    assert dup.len() == 2
+    // nested numeric/string arrays: the string is found,
+    // numbers need no decoding (raw search covers them)
+    let nest = kept_json_strings("text", std.bytes.of_str(
+        "{\"a\":[123,[\"\\u0041nna\"]]}"))
+    assert nest.len() == 1
+        && bytes_eq(nest[0], std.bytes.of_str("Anna"))
+    // cross-boundary: Ann + a stay separate entries, never
+    // one joined Anna
+    let cross = kept_json_strings("text", std.bytes.of_str(
+        "[\"\\u0041nn\",\"\\u0061\"]"))
+    assert cross.len() == 2 && cross[0].len() == 3
+        && cross[1].len() == 1
+    // valid escape pairs: surrogate pair, quote, backslash
+    let sp = kept_json_strings("text", std.bytes.of_str(
+        "{\"t\":\"\\ud83d\\ude00Anna\"}"))
+    assert sp.len() == 1 && sp[0].len() == 8 && sp[0][0] == 240
+    let qq = kept_json_strings("text", std.bytes.of_str(
+        "{\"t\":\"\\\"Anna\\\"\"}"))
+    assert qq.len() == 1 && qq[0].len() == 6 && qq[0][0] == 34
+    // kept text: whole valid object/array only, leading
+    // whitespace allowed; scalar/bare/malformed stay raw-only
+    assert kept_json_strings("text", std.bytes.of_str(
+        "  {\"t\":\"\\u201cAnna\\u201d\"}")).len() == 1
+    assert kept_json_strings("text", std.bytes.of_str(
+        "[\"\\u201cAnna\\u201d\"]")).len() == 1
+    assert kept_json_strings("text", std.bytes.of_str(
+        "\"\\u201cAnna\\u201d\"")).len() == 0
+    assert kept_json_strings("text", std.bytes.of_str(
+        "\\u201cAnna\\u201d")).len() == 0
+    assert kept_json_strings("text", std.bytes.of_str(
+        "{not json \\u0042Anna")).len() == 0
+    assert kept_json_strings("text", std.bytes.of_str(
+        "{\"t\":\"\\u0041nna\",}")).len() == 0
+    // known JSON column: scalar decodes, malformed does not
+    assert kept_json_strings("json", std.bytes.of_str(
+        "\"\\u201cAnna\\u201d\"")).len() == 1
+    assert kept_json_strings("json", std.bytes.of_str(
+        "{\"t\":\"Anna\",}")).len() == 0
+    // non-text types never JSON-decode here
+    assert kept_json_strings("blob", std.bytes.of_str(
+        "{\"t\":\"\\u0041nna\"}")).len() == 0
+    // plain-literal peek
+    assert plain_literal_first_byte(
+        std.bytes.of_str("'  {\"t\":1}'")) == 123
+    assert plain_literal_first_byte(
+        std.bytes.of_str("_utf8mb4'[1]'")) == 91
+    assert plain_literal_first_byte(
+        std.bytes.of_str("'hello'")) == 104
+    assert plain_literal_first_byte(
+        std.bytes.of_str("'   '")) == 0
+    // Bloom: floor, growth, explicit 16 MiB cap per filter
+    assert bloom_bytes_for(0) == 65536
+    assert bloom_bytes_for(17000000) == 1000000
+    assert bloom_bytes_for(10000000000) == 16777216
+    assert BLOOM_MAX_BYTES == 16777216
 }

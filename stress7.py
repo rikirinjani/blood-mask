@@ -100,6 +100,9 @@ def phones(millions):
           f"leftovers={leftovers()}")
     print(f"  phases MiB: " + " ".join(
         f"{p}={int(k)/1024:.1f}" for p, k in phases))
+    for line in err.splitlines():
+        if line.startswith("disk "):
+            print(" ", line)
     for p in (src, dst):
         if p.exists():
             p.unlink()

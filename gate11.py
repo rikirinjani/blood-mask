@@ -483,6 +483,47 @@ def main():
           and "Delta v2" not in readme
           and "blood-delta-stream<TAB>2" not in readme)
 
+    # Delta v5 snapshot skips: view/trigger named via !skip,
+    # utf8mb3/latin1 tables carry unsupported_charset, and a
+    # mysqldump conditional PARTITION fragment is presence.
+    skip_sql = ("USE `shop`;\n"
+                "CREATE TABLE `g` (`id` int PRIMARY KEY);\n"
+                "INSERT INTO `g` VALUES (1);\n"
+                "CREATE VIEW `v` AS SELECT `id` FROM `g`;\n"
+                "DELIMITER ;;\n"
+                "CREATE TRIGGER `trg` AFTER INSERT ON `g` "
+                "FOR EACH ROW BEGIN SET @x = NEW.id; END ;;\n"
+                "DELIMITER ;\n"
+                "CREATE TABLE `tl` (`id` int PRIMARY KEY, "
+                "`m` varchar(20)) DEFAULT CHARSET=latin1;\n"
+                "INSERT INTO `tl` VALUES (1,'x');\n"
+                "CREATE TABLE `t3` (`id` int PRIMARY KEY) "
+                "DEFAULT CHARSET=utf8mb3;\n"
+                "CREATE TABLE `tp` (`id` int PRIMARY KEY, "
+                "`d` date) ENGINE=InnoDB "
+                "DEFAULT CHARSET=utf8mb4\n"
+                "/*!50100 PARTITION BY RANGE (YEAR(`d`)) "
+                "(PARTITION p0 VALUES LESS THAN (2020)) */;\n")
+    src, _pf = write("snapshot-v5-skip", skip_sql, "")
+    r = run(["--snapshot", str(src)])
+    out = r.stdout.decode(errors="replace")
+    check("snapshot v5 view/trigger !skip + charset/"
+          "partition presence",
+          r.returncode == 0
+          and "!skip\t73686f70\t76\tview\n" in out
+          and "!skip\t73686f70\t747267\ttrigger\n" in out
+          and out.count("unsupported_charset") == 2
+          and ",partitioning" in out,
+          out[:800] + r.stderr.decode(errors="replace")[-200:])
+    src, _pf = write("values-v5-refuse", skip_sql, "")
+    r = run(["--values", str(src)])
+    check("values mode still refuses view/trigger/latin1",
+          r.returncode == 2 and r.stdout == b"",
+          r.stderr.decode(errors="replace")[-200:])
+    check("README snapshot-only skip wording",
+          "!skip" in readme and "unsupported_charset" in readme
+          and "snapshot-only" in readme)
+
     passed = sum(1 for _, ok in results if ok)
     print(f"\ngate11: {passed}/{len(results)} checks passed")
     return 0 if passed == len(results) else 1

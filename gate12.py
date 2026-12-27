@@ -12,8 +12,8 @@ scoped leak-ok= is present, so a clean large-ish synthetic
 dump passes the default budget; the long-needle Bloom join's
 second length+hash filter keeps prefix-hit candidate records
 from spilling quadratically. MariaDB 11.8 NOTE_VERBOSITY
-header line allowed exact, closing restore line guessed
-symmetric and untested against a real 11.8 dump here. Leak
+header line allowed exact, closing restore line verified
+against a real 11.8.3 dump externally (v13). Leak
 copies: binary null from 0x needles the decoded bytes, a
 short original after a JSON \\n/\\t escape is at a boundary,
 the JSON \\/ form is always staged, and a nulled
@@ -243,8 +243,7 @@ def main():
     check("disk estimate counts decoded/second/spans "
           "(keep+nonkeep) and per-source only when scoped",
           r.returncode == 0 and r2.returncode == 0
-          and est_plain == base_est + min(3 * in_len,
-                                          201326592)
+          and est_plain == base_est + 3 * in_len
           and est_scoped == est_plain + min(2 * in_len,
                                             134217728),
           f"plain={est_plain} scoped={est_scoped} "
@@ -523,10 +522,10 @@ def main():
           not re.search(r"\b(Dots|Duet)\b", readme)
           and not re.search(r"\b[Rr]ound \d", readme)
           and not re.search(r"\bseq \d", readme))
-    check("README NOTE_VERBOSITY closing untested stated",
+    check("README NOTE_VERBOSITY 11.8 verified stated",
           "NOTE_VERBOSITY" in readme
-          and "guessed symmetric" in readme
-          and "untested against a real 11.8" in readme)
+          and "11.8.3" in readme
+          and "guessed symmetric" not in readme)
     check("README gate12 listed",
           "python3 gate12.py" in readme)
 

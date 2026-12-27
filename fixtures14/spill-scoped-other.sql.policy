@@ -1,0 +1,4 @@
+`synthetic`.`t`.`email` mask link=email
+`synthetic`.`t`.`name` mask link=name
+`synthetic`.`t`.`code` mask link=code
+`synthetic`.`t`.`doc` keep leak-ok=`synthetic`.`t`.`name`
