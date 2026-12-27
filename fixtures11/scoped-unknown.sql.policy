@@ -1,0 +1,6 @@
+`synthetic`.`t`.`id` keep
+`synthetic`.`t`.`name` mask link=name
+`synthetic`.`t`.`born` null
+`synthetic`.`t`.`phone` fixed:800000000000
+`synthetic`.`t`.`note` keep leak-ok=`synthetic`.`t`.`nope`
+`synthetic`.`t`.`city` keep

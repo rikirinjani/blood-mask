@@ -3,7 +3,7 @@
 
 All fixtures are synthetic (example.invalid, invented rows); never point
 this at a real dump. Regenerates fixtures/ deterministically, runs
-./mask on each, and requires sha256(input) == sha256(output) for 20/20.
+./mask --copy on each, and requires sha256(input) == sha256(output) for 20/20.
 Also checks closed-by-default negatives: each must exit non-zero and
 create no output file.
 """
@@ -245,7 +245,7 @@ def main() -> int:
         src.write_bytes(data)
         if dst.exists():
             dst.unlink()
-        r = subprocess.run([str(ROOT / "mask"), str(src), str(dst)],
+        r = subprocess.run([str(ROOT / "mask"), "--copy", str(src), str(dst)],
                            capture_output=True, text=True)
         ok = (r.returncode == 0 and dst.exists()
               and sha(dst.read_bytes()) == sha(data))
@@ -264,7 +264,7 @@ def main() -> int:
         src.write_bytes(data)
         if dst.exists():
             dst.unlink()
-        r = subprocess.run([str(ROOT / "mask"), str(src), str(dst)],
+        r = subprocess.run([str(ROOT / "mask"), "--copy", str(src), str(dst)],
                            capture_output=True, text=True)
         ok = r.returncode != 0 and not dst.exists()
         refused += ok
@@ -274,7 +274,7 @@ def main() -> int:
     src = OUT / "neg-grant.sql"
     dst = OUT / "neg-sentinel.out.sql"
     dst.write_bytes(b"sentinel")
-    r = subprocess.run([str(ROOT / "mask"), str(src), str(dst)],
+    r = subprocess.run([str(ROOT / "mask"), "--copy", str(src), str(dst)],
                        capture_output=True, text=True)
     sentinel_ok = r.returncode != 0 and dst.read_bytes() == b"sentinel"
     print(f"negative sentinel-output       "

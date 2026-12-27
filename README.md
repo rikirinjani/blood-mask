@@ -1,7 +1,73 @@
 # blood-mask
 
-Lossless mysqldump parser in Blood 0.0.22, plus a
-closed-by-default masking mode under a fully qualified policy.
+## What
+
+A lossless mysqldump parser in Blood 0.0.22 with a
+closed-by-default masking mode: given a mysqldump and a fully
+qualified per-column policy, it writes a masked dump (HMAC
+pseudonyms that keep joins, `null`/`fixed:` for dates and
+numbers, explicit `keep` for the rest), or refuses and writes
+nothing. It also emits a parsed-value oracle (`--values`) and
+a Delta v3 snapshot stream (`--snapshot`) for blood-delta.
+Local only, synthetic dumps only in development; experimental,
+not production-safe (unaudited Blood std.crypto).
+
+## How
+
+```
+./mask --mask POLICY IN.sql OUT.sql   # mask under policy (key via --key-file or BLOOD_MASK_KEY)
+./mask --copy IN.sql OUT.sql          # explicit identical UNMASKED copy (parse + re-emit, warns)
+./mask --check IN.sql                 # parse only, write nothing
+./mask --values IN.sql                # parsed row values, hex TSV
+./mask --snapshot IN.sql              # Delta v3 stream
+```
+
+Plain `./mask IN.sql OUT.sql` refuses (round 11): an identical
+unmasked copy must be asked for with `--copy`, so a forgotten
+`--mask` cannot silently ship the original. Every column needs
+an explicit policy disposition; after masking, a whole-file
+leak search looks for every distinct masked/nulled/fixed
+original outside replacement spans and refuses on a hit. The
+stderr receipt lists counts, key/domain configuration, any
+`leak-ok` allowances, and a `whole_value_leak_search_only`
+warning for every kept text column.
+
+## Can't
+
+- It is not an anonymity proof: pseudonyms are deterministic
+  under the key (anyone with the key can test a guess), and
+  the leak search finds whole values only -- a part of a
+  masked value (`Alice` from `Alice Example`) standing in a
+  kept column is not caught, which is why every kept text
+  column is receipted with that warning. Mask or null free
+  text if parts matter.
+- It refuses, closed by default, anything outside its
+  mysqldump whitelist (triggers/views/routines in mask mode,
+  generated columns, unsupported charsets/collations, GTID,
+  unknown tables/columns, CHECK/COMMENT cases without an
+  explicit opt-in, oversized tokens/statements). A refusal
+  writes nothing and leaves an existing output untouched.
+- Short originals (1-3 bytes) cannot be searched (counted
+  `too_short_not_searched=`); 4-7 byte originals inside a
+  longer word are not caught; percent/HTML encodings and
+  some comment/DDL copies are searched raw/canonical only.
+  Header lines naming the source host/database are copied
+  as they are -- check them before sharing.
+- `--chunk`/`--split` are an in-memory split-invariance
+  diagnostic, not for real dumps. No MariaDB/MySQL load gate
+  runs on this machine (see Known limits).
+
+Round 11 (external review) makes plain `IN OUT` refuse in
+favour of explicit `--copy`, receipts every kept text column
+with the whole-value-only warning, keeps null/fixed/marker
+originals in the leak search with `source_action=` in the
+refusal, and adds scoped `keep leak-ok=`db`.`table`.`column``
+(originals of that one source column may stand in this kept
+column; every other source still refuses, and a value that is
+an original of several source columns is never
+scoped-suppressed). Bare `keep leak-ok` remains and is
+receipted as allowing every source. HMAC prefix stays
+blood-mask/v6, so fakes still join.
 Round 3 is streaming/bounded-memory in normal mode (fixed buffers,
 token/statement caps, disk spill for distinct/needle records,
 temp-file output renamed only on success); round 4 adds a private
@@ -65,10 +131,10 @@ one. See `DESIGN.md` and `REPORT.md`.
 export PATH=$HOME/.blood/toolchains/v0.0.22:$PATH
 blood check && blood test && blood lint
 blood build -o mask
-./mask IN.sql OUT.sql                 # parse + re-emit; OUT identical to IN
+./mask --copy IN.sql OUT.sql          # parse + re-emit; OUT identical to IN (UNMASKED, warns)
 ./mask --check IN.sql                 # parse only, write nothing
 ./mask --values IN.sql                # parsed row values, hex TSV (below)
-./mask --snapshot IN.sql              # Delta v2 stream (below)
+./mask --snapshot IN.sql              # Delta v3 stream (below)
 BLOOD_MASK_KEY=... ./mask --mask POLICY IN.sql OUT.sql
 ./mask --chunk 7 --values IN.sql      # incremental lexer, 7-byte pieces
 ./mask --split 123 --values IN.sql    # incremental lexer, one split point
@@ -82,6 +148,7 @@ python3 gate7.py                      # round 7: memory phases/leak boundary+lea
 python3 gate8.py                      # round 8: fixed/marker on PK/UNIQUE refuse, CHECK/FK-null receipt, Python HMAC
 python3 gate9.py                      # round 9: escaped/trailing-space leak, /*M! whitelist, spill names, shared-prefix join, prefix-unique, chunk 0600
 python3 gate10.py                     # round 10: decoded kept-value leak (mixed-escape + hex X'' kept note refuse, sentinel, scale RSS)
+python3 gate11.py                     # round 11: plain IN OUT refuses/--copy, kept-text receipt warnings, null/fixed leak source_action, scoped leak-ok=, snapshot v3 descriptors
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 BLOOD_MASK_DEBUG_RSS=1 ./mask ...     # phase VmHWM to stderr
@@ -113,32 +180,62 @@ all decoded), `number` (raw token text), `bool` (`31`/`30`),
 `null` (value `-`) or `default` (value `-`). Empty string is
 `string` with an empty value field — distinct from NULL.
 
-## --snapshot (Delta v2 stream)
+## --snapshot (Delta v3 stream)
 
-Producer for blood-delta v2. Streaming only (`--chunk`/`--split`
+Producer for blood-delta v3. Streaming only (`--chunk`/`--split`
 with `--snapshot` refuses). Output is a versioned, schema-bearing,
-receipt-sealed stream:
+receipt-sealed stream (tab-separated; identifiers and descriptors
+hex-encoded):
 
 ```
-!blood-delta-stream<TAB>2<TAB>blood-mask<TAB>9
-!schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks
+!blood-delta-stream<TAB>3<TAB>blood-mask<TAB>9
+!schema<TAB>db_hex<TAB>table_hex<TAB>cols<TAB>pk<TAB>fks<TAB>indexes
 !drop<TAB>db_hex<TAB>table_hex
 db_hex<TAB>table_hex<TAB>column_hex<TAB>row<TAB>kind<TAB>value_hex
-!receipt<TAB>2<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
+!receipt<TAB>3<TAB>parser=blood-mask/9<TAB>input_sha256=...<TAB>stream_sha256=...<TAB>records=N<TAB>tables=T<TAB>rows=dbhex.tablehex:N,...
 ```
 
-One `!schema` line per `CREATE TABLE`: columns with canonicalised
-type descriptors (length/scale, unsigned, not-null, collation;
-integer display width dropped), primary key, and FK groups
-(multi-pair group = one composite FK). Descriptors omit defaults,
-non-PK indexes, enum/set members, and auto_increment. An empty
-created table is present in the schema and in the receipt row
-counts with 0 rows, so empty is distinguishable from dropped.
-`!drop` is emitted only when dropping a known empty table;
-dropping a table that already emitted rows refuses in snapshot
-mode (the stream cannot represent that incarnation
-unambiguously), and `DROP TABLE IF EXISTS` of an unknown table
-emits nothing.
+One `!schema` line per `CREATE TABLE`, in declaration order:
+`cols` is `name_hex:type_desc_hex,...`, `pk` is `name_hex,...`
+or `-`, `fks` groups pairs
+`child_hex>refdb_hex.reftable_hex.refcol_hex` joined by `,`
+(groups separated by `;`, a multi-pair group is one composite
+FK, or `-`), and `indexes` is hex(index descriptor) joined by
+`;` or `-` (UNIQUE / INDEX / FULLTEXT / SPATIAL, inline and
+table-level, duplicates kept; the PRIMARY KEY is the `pk`
+field, not repeated there).
+
+Type descriptors are canonicalised only where the server treats
+spellings as the same type (integer display width dropped,
+bool/integer/numeric/serial aliases folded) and carry, in order:
+the type, enum/set `members=N:sha256:...`, length/scale where
+the type keeps it (char/varchar/binary/varbinary/bit/decimal/
+float/double), `unsigned`, `notnull`, `collate=...`,
+`auto_increment`, and the DEFAULT descriptor
+(`default=null`, `default=bool:true/false`,
+`default=number:<canonical>`, or
+`default=string:sha256:...` / `default=bytes:sha256:...` /
+`default=expr:sha256:...` / `default=unknown`). Index
+descriptors are `kind:name_hex_or_-:parts` with optional
+`:using=<engine>`, `:invisible`, and
+`:options=sha256:...`; functional index parts are
+`expr:sha256:...`. Literal-bearing parts (enum/set members,
+string/bytes/expression defaults, functional index
+expressions, index options) are SHA-256 fingerprints of the
+decoded/normalised form, never the literal itself, so the
+stream carries no original schema literals while
+equal-rows-but-different-constraint snapshots still differ.
+CHECK constraints, generated columns, comments, ON UPDATE, FK
+names/actions, table options and partitioning are NOT modelled
+(Delta states `schema_scope=modeled_only`).
+
+An empty created table is present in the schema and in the
+receipt row counts with 0 rows, so empty is distinguishable
+from dropped. `!drop` is emitted only when dropping a known
+empty table; dropping a table that already emitted rows
+refuses in snapshot mode (the stream cannot represent that
+incarnation unambiguously), and `DROP TABLE IF EXISTS` of an
+unknown table emits nothing.
 
 Value kinds match `--values` plus `bytes`: `X'..'`/`B'..'` and
 unsigned `0x..`/`0b..` literals emit exact decoded bytes with
@@ -150,7 +247,7 @@ The final `!receipt` line seals the stream: SHA-256 of every
 preceding byte exactly, the input dump's SHA-256, value-record
 count, schema-table count, and per-table row counts. It is
 appended only after the whole dump parsed successfully, and the
-stream is copied to stdout only then — a refusal prints nothing,
+stream is copied to stdout only then -- a refusal prints nothing,
 so a truncated or failed production cannot be mistaken for a
 complete snapshot. Disk budget: mode-2 (values/snapshot)
 preflight estimate is 6x input + 16 MiB (a 6M-row 4-column
@@ -172,6 +269,7 @@ escaped backtick):
 `synthetic`.`a`.`born` null
 `synthetic`.`a`.`hired` fixed:2000-01-01
 `synthetic`.`a`.`city` keep leak-ok
+`synthetic`.`a`.`note` keep leak-ok=`synthetic`.`a`.`born`
 `synthetic`.`a`.`email2` mask link=email keep-meta
 ```
 
@@ -313,13 +411,19 @@ escaped backtick):
   other `/*M!` payload refuses in every mode, and `/*+`
   optimizer-hint comments refuse. After masking, a
   case-insensitive (ASCII only) whole-file leak search looks
-  for every distinct masked/nulled/fixed original outside
-  replacement spans and refuses, writing nothing, on a hit;
-  the refusal names the source column and match count, never
-  the value. That search is bounded, not a proof:
-  only whole values are searched (a part of a masked value -- `Alice`
-  from `Alice Example` -- standing in a kept column is not
-  caught), in their raw form and in canonical escaped forms
+  for every distinct masked/marker/nulled/fixed original
+  outside replacement spans and refuses, writing nothing, on
+  a hit; the refusal names the source column, match count and
+  `source_action=` (mask/marker/null/fixed), never the value.
+  Null/fixed/marker originals are searched on purpose: a
+  nulled birth date or a fixed phone number still standing in
+  a kept note is a leak, and common values are handled with
+  the scoped allowance below, not by not searching. That
+  search is bounded, not a proof:
+  only whole values are searched (a part of a masked value -- `Alice` from
+  `Alice Example` -- standing in a kept column is not caught;
+  the receipt therefore lists every kept text column as
+  `warning kept_text=... whole_value_leak_search_only`), in their raw form and in canonical escaped forms
   (SQL backslash escapes, doubled quotes, JSON escapes and
   JSON-inside-SQL), with the trimmed normalised form for
   pad-space `_ci`. Kept INSERT values are also searched
@@ -330,8 +434,9 @@ escaped backtick):
   originals only, so a mixed-escape or hex kept note spelling
   an original refuses, while a decoded literal backslash-n
   does not false-match a newline original; a match must lie
-  inside one kept value, and `keep leak-ok` columns are
-  excluded by name. An odd-length `X'..'` kept literal
+  inside one kept value; bare `keep leak-ok` columns are
+  excluded by name, scoped `leak-ok=` columns are searched
+  with only their named sources suppressed. An odd-length `X'..'` kept literal
   refuses undecodable, as `--values` does. Still not decoded:
   comment/DDL/header copies (searched raw/canonical only;
   an original over 4 MiB in escaped form there may not be
@@ -342,11 +447,22 @@ escaped backtick):
   a word boundary (masked `Rose` with kept city `Rosemont`
   passes; kept note `call Rose` refuses); long originals
   (>=8 bytes) match anywhere. A short original embedded in a
-  longer alphanumeric token is not caught. `keep leak-ok`
-  names one kept column whose values may legitimately contain
-  a masked original; matches inside that column's kept values
-  are suppressed and the receipt shows `leak_ok=1` plus a
-  span-skip count. Originals under 4 bytes or bare SQL
+  longer alphanumeric token is not caught. Bare
+  `keep leak-ok` names one kept column whose values may
+  legitimately contain any masked original; matches inside
+  that column's kept values are suppressed and the receipt
+  shows `leak_ok=1` (bare: every source) plus a span-skip
+  count. Scoped `keep leak-ok=`db`.`table`.`column`` (the
+  unquoted `db.table.column` spelling also parses; repeat for
+  several sources; never mixed with bare leak-ok, and the
+  source must be a mask/marker/null/fixed policy column)
+  suppresses only that source column's originals inside this
+  kept column -- every other source still refuses, in the raw
+  and decoded searches alike, and a value that is an original
+  of several source columns is never scoped-suppressed. The
+  receipt shows `leak_ok_scoped=`db`.`table`.`column`` per
+  allowance. Prefer the scoped form: bare leak-ok switches
+  the search off for the whole kept column. Originals under 4 bytes or bare SQL
   keywords cannot be searched; they are counted per column as
   `too_short_not_searched=` in the receipt. Header/comment
   lines are copied as they are -- including the
@@ -356,9 +472,11 @@ escaped backtick):
   original values) go to stderr. Pseudonymisation is not
   anonymity.
 
-The plain round-trip mode remains a parser only and makes no
-masking claim; it still accepts e.g. trigger bodies so the v1
-round-trip gate keeps covering them.
+The `--copy` round-trip mode remains a parser only and makes
+no masking claim (it warns that the copy is unmasked); it
+still accepts e.g. trigger bodies so the v1 round-trip gate
+keeps covering them. Plain `IN.sql OUT.sql` without `--copy`
+or `--mask` refuses.
 
 ## Known limits
 

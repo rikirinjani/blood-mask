@@ -1,6 +1,20 @@
 namespace mask
 
-// blood-mask v10 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v11 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v11 (external review): plain IN OUT refuses -- an identical
+// unmasked copy now needs explicit --copy (and warns), so a
+// forgotten --mask cannot silently ship the original; the
+// receipt lists every kept text column with a whole-value-only
+// warning (a part of a masked value in kept text, e.g. Alice
+// from Alice Example, is not caught); null/fixed/marker
+// originals stay leak-searched (a nulled date/phone standing
+// in a kept note is a leak), but `keep leak-ok=`db`.`t`.`c``
+// now scopes the allowance to originals of that one source
+// column instead of switching the search off for the whole
+// kept column (bare leak-ok remains, receipted as such), and
+// leak refusals name the source disposition. A value that is
+// an original of several source columns is never scoped-
+// suppressed. HMAC prefix stays blood-mask/v6: fakes join.
 // v10 (Dots seq 849): decoded kept-value leak search. A kept
 // INSERT value whose literal form transforms its bytes (mixed
 // SQL escaping, X'..'/B'..', unsigned 0x../0b..) is decoded with
@@ -1495,12 +1509,16 @@ struct Pol {
     db: str, table: str, col: str, action: u64, domain: str,
     seen: bool, count: u64, replaced: u64, exact: bool,
     check_ok: bool, fake_len: u64, explicit_domain: bool,
-    fixed_val: str, leak_ok: bool, keep_meta: bool, too_short: u64
+    fixed_val: str, leak_ok: bool, leak_ok_srcs: Vec<str>,
+    keep_meta: bool, too_short: u64
     // action: 0 keep, 1 mask (HMAC), 2 marker (constant, for
     // tests), 3 null (every non-NULL value -> NULL), 4 fixed
     // (every non-NULL value -> fixed:VALUE, NULL stays NULL);
-    // leak_ok (keep only): needle matches inside this column's
-    // kept values are suppressed by name; keep_meta (non-keep):
+    // leak_ok (keep only): bare leak-ok suppresses needle
+    // matches inside this column's kept values for every
+    // source; leak_ok_srcs (keep only, v11) holds canonical
+    // `db`.`table`.`column` labels and suppresses only
+    // originals of those source columns. keep_meta (non-keep):
     // COMMENT/enum metadata on this column may pass;
     // too_short: replaced values the leak search could not
     // search (<4 bytes or a bare SQL keyword), per column
@@ -1516,6 +1534,7 @@ struct Ctx {
     tables: Vec<Tbl>, cols: Vec<Col>, pols: Vec<Pol>,
     values_out: str,
     repl_starts: Vec<u64>, repl_ends: Vec<u64>, repl_text: Vec<str>,
+    repl_tags: Vec<u64>,
     dom_names: Vec<str>, dom_norm: Vec<u64>, dom_distinct: Vec<u64>,
     dom_fake_len: Vec<u64>,
     // pending FOREIGN KEY pairs, validated at end of dump (the
@@ -1531,7 +1550,7 @@ struct Ctx {
     needles: Vec<Vec<u8>>, needle_pis: Vec<u64>,
     // v10: decoded transformed kept values (in-memory pipeline;
     // streaming spills them instead), leak-ok columns excluded
-    kept_decoded: Vec<Vec<u8>>,
+    kept_decoded: Vec<Vec<u8>>, kept_decoded_tags: Vec<u64>,
     key: str,
     // --snapshot (Delta v3 stream): schema/drop lines queued by
     // CREATE/DROP TABLE analysis, flushed by the streaming
@@ -1542,7 +1561,7 @@ struct Ctx {
 // Policy file: one disposition per line, fully qualified and
 // backtick-quoted so dots/backticks inside identifiers cannot be
 // mis-split (Dots seq 709):
-//   `db`.`table`.`column` keep [leak-ok]
+//   `db`.`table`.`column` keep [leak-ok | leak-ok=`db`.`t`.`c` ...]
 //   `db`.`table`.`column` mask [link=DOMAIN] [len=15..31]
 //                               [exact] [check-ok] [keep-meta]
 //   `db`.`table`.`column` marker [check-ok] [keep-meta]
@@ -1552,8 +1571,15 @@ struct Ctx {
 // type and NOT NULL are checked against the CREATE TABLE, the
 // fixed value is validated for the column type, NULL stays
 // NULL under fixed, and every replaced original still enters
-// the leak search. leak-ok names one kept column whose values
-// may legitimately contain a masked original as a substring;
+// the leak search (v11: that includes null/fixed/marker
+// originals -- a nulled birth date standing in a kept note is
+// still a leak; common values are handled by scoping, not by
+// not searching). Bare leak-ok names one kept column whose
+// values may legitimately contain any masked original as a
+// substring; leak-ok=`db`.`table`.`column` (or the unquoted
+// db.table.column spelling) scopes that allowance to
+// originals of that one source column only, repeatable for
+// several sources, never mixed with bare leak-ok;
 // keep-meta names one masked column whose COMMENT/enum
 // metadata may pass (it is still leak-searched).
 // Blank lines and # comments are skipped. Bare names, duplicates
@@ -1588,6 +1614,70 @@ fn all_digits(s: str) -> bool {
         if !is_digit(b[i]) { return false }
     }
     true
+}
+
+// Parse a scoped leak-ok source: `db`.`table`.`column`
+// (`` is an escaped backtick, dots inside identifiers safe)
+// or the plain db.table.column spelling (word chars and $
+// only). Returns (ok, canonical `db`.`table`.`column` label).
+fn parse_leak_src(v: str) -> (bool, str) {
+    let b = std.bytes.of_str(v)
+    let parts: Vec<str> = []
+    if b.len() > 0 && b[0] == 96 {
+        let p: u64 = 0
+        for part_i in 0..3 {
+            if p >= b.len() || b[p] != 96 { return (false, "") }
+            p += 1
+            let idb: Vec<u8> = []
+            let closed = false
+            while p < b.len() {
+                if b[p] == 96 {
+                    if p + 1 < b.len() && b[p + 1] == 96 {
+                        idb.push(96)
+                        p += 2
+                    } else {
+                        closed = true
+                        p += 1
+                        break
+                    }
+                } else {
+                    idb.push(b[p])
+                    p += 1
+                }
+            }
+            if !closed || idb.len() == 0 { return (false, "") }
+            let ids = (try std.text.from_utf8(idb)).ok() ?? ""
+            if ids == "" { return (false, "") }
+            parts.push(ids)
+            if part_i < 2 {
+                if p >= b.len() || b[p] != 46 {
+                    return (false, "")
+                }
+                p += 1
+            }
+        }
+        if p != b.len() { return (false, "") }
+    } else {
+        let start: u64 = 0
+        for i in 0..b.len() + 1 {
+            if i == b.len() || b[i] == 46 {
+                if i == start { return (false, "") }
+                parts.push(v[start..i].clone())
+                start = i + 1
+            } else if !is_word_char(b[i]) {
+                return (false, "")
+            }
+        }
+        if parts.len() != 3 { return (false, "") }
+    }
+    let label = "`"
+    label.push(parts[0].clone())
+    label.push("`.`")
+    label.push(parts[1].clone())
+    label.push("`.`")
+    label.push(parts[2].clone())
+    label.push("`")
+    (true, label)
 }
 
 fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
@@ -1659,7 +1749,8 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
             if p >= le || text[p] == 13 { break }
             let ws2 = p
             while p < le && (is_word_char(text[p]) || text[p] == 45
-                             || text[p] == 61)
+                             || text[p] == 61 || text[p] == 46
+                             || text[p] == 96)
                 && text[p] != 36 { p += 1 }
             if p == ws2 {
                 return (false, "trailing text on policy line (closed)",
@@ -1667,7 +1758,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
             }
             words.push((try std.text.from_utf8_slice(
                 text[ws2..p])).ok() ?? "")
-            if words.len() > 5 {
+            if words.len() > 12 {
                 return (false, "trailing text on policy line (closed)",
                         pols)
             }
@@ -1676,6 +1767,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
         let exact = false
         let check_ok = false
         let leak_ok = false
+        let leak_srcs: Vec<str> = []
         let keep_meta = false
         let fake_len: u64 = 31
         let len_seen = false
@@ -1686,8 +1778,26 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
                 exact = true
             } else if w == "check-ok" && !check_ok {
                 check_ok = true
-            } else if w == "leak-ok" && !leak_ok {
+            } else if w == "leak-ok" && !leak_ok
+                && leak_srcs.len() == 0 {
                 leak_ok = true
+            } else if wb.len() > 8 && w[0..8].clone() == "leak-ok="
+                && !leak_ok {
+                let (oks, label) = parse_leak_src(
+                    w[8..wb.len()].clone())
+                if !oks {
+                    return (false,
+                        "bad leak-ok= source (closed; leak-ok=`db`.`table`.`column`)",
+                        pols)
+                }
+                for si in 0..leak_srcs.len() {
+                    if leak_srcs[si] == label {
+                        return (false,
+                            "duplicate leak-ok= source (closed)",
+                            pols)
+                    }
+                }
+                leak_srcs.push(label)
             } else if w == "keep-meta" && !keep_meta {
                 keep_meta = true
             } else if wb.len() > 5 && w[0..5].clone() == "link="
@@ -1711,7 +1821,8 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
                             "len= must be 15..31 (closed)", pols)
                 }
             } else if wi == 0 && domain == "" && !len_seen
-                && !exact && !check_ok && !leak_ok && !keep_meta {
+                && !exact && !check_ok && !leak_ok && !keep_meta
+                && leak_srcs.len() == 0 {
                 // pre-v5 bare domain word
                 domain = w
                 if !domain_name_ok(domain.clone()) {
@@ -1760,7 +1871,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
                     "check-ok only allowed with mask/marker/null/fixed (closed)",
                     pols)
         }
-        if action != 0 && leak_ok {
+        if action != 0 && (leak_ok || leak_srcs.len() > 0) {
             return (false, "leak-ok only allowed with keep (closed)",
                     pols)
         }
@@ -1808,8 +1919,35 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
             check_ok: check_ok, fake_len: fake_len,
             explicit_domain: explicit_domain,
             fixed_val: fixed_val, leak_ok: leak_ok,
+            leak_ok_srcs: leak_srcs,
             keep_meta: keep_meta, too_short: 0
         })
+    }
+    // v11: a scoped leak-ok source must name a non-keep policy
+    // column (mask/marker/null/fixed); anything else is a typo
+    // that would silently allow nothing -- refuse closed.
+    for pi in 0..pols.len() {
+        for si in 0..pols[pi].leak_ok_srcs.len() {
+            let src = pols[pi].leak_ok_srcs[si].clone()
+            let found = false
+            for pj in 0..pols.len() {
+                if pols[pj].action != 0 {
+                    let label = "`"
+                    label.push(pols[pj].db.clone())
+                    label.push("`.`")
+                    label.push(pols[pj].table.clone())
+                    label.push("`.`")
+                    label.push(pols[pj].col.clone())
+                    label.push("`")
+                    if label == src { found = true }
+                }
+            }
+            if !found {
+                return (false,
+                    "leak-ok= source is not a mask/marker/null/fixed policy column (closed)",
+                    pols)
+            }
+        }
     }
     (true, "", pols)
 }
@@ -4248,6 +4386,40 @@ fn col_label(db: str, table: str, col: str) -> str {
     s
 }
 
+fn action_name(action: u64) -> str {
+    if action == 0 { "keep" }
+    else if action == 1 { "mask" }
+    else if action == 2 { "marker" }
+    else if action == 3 { "null" }
+    else { "fixed" }
+}
+
+// v11 scoped leak-ok: does kept column kept_pi allow originals
+// of source column src_pi inside its kept values? Bare
+// leak-ok allows every source; leak-ok=`db`.`t`.`c` allows
+// only the named source(s).
+fn leak_ok_allows(pols: Vec<Pol>, kept_pi: u64, src_pi: u64)
+        -> bool {
+    if kept_pi >= pols.len() || src_pi >= pols.len() {
+        return false
+    }
+    if pols[kept_pi].leak_ok { return true }
+    let src = col_label(pols[src_pi].db.clone(),
+                        pols[src_pi].table.clone(),
+                        pols[src_pi].col.clone())
+    for si in 0..pols[kept_pi].leak_ok_srcs.len() {
+        if pols[kept_pi].leak_ok_srcs[si] == src { return true }
+    }
+    false
+}
+
+fn has_scoped_leak_ok(pols: Vec<Pol>) -> bool {
+    for pi in 0..pols.len() {
+        if pols[pi].leak_ok_srcs.len() > 0 { return true }
+    }
+    false
+}
+
 // Collation normalisation of decoded value bytes (Duet seq 721).
 // Class 1: printable ASCII only, lower-case, strip trailing spaces.
 // Class 3: printable ASCII only, lower-case only (nopad).
@@ -5023,18 +5195,28 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 return (false, starts[vt],
                     "undecodable kept value (closed)")
             }
-            if kstatus == 1 { ctx.kept_decoded.push(kdec) }
+            if kstatus == 1 {
+                ctx.kept_decoded.push(kdec)
+                ctx.kept_decoded_tags.push(
+                    if ctx.pols[pi].leak_ok_srcs.len() > 0 {
+                        pi + 1
+                    } else { 0 })
+            }
         }
-        if ctx.pols[pi].leak_ok {
+        if ctx.pols[pi].leak_ok
+            || ctx.pols[pi].leak_ok_srcs.len() > 0 {
             // record the kept span as an identity replacement
-            // so the leak search skips matches inside it (the
-            // named leak-ok opt-out, Dots/Duet seq 803/804)
+            // so the leak search can skip matches inside it:
+            // tag 0 for bare leak-ok (every source), tag pi+1
+            // for scoped leak-ok (named sources only, v11)
             let raw = (try std.text.from_utf8_slice(
                 data[starts[vt]..ends[vend - 1]])).ok() ?? ""
             if raw != "" {
                 ctx.repl_starts.push(starts[vt])
                 ctx.repl_ends.push(ends[vend - 1])
                 ctx.repl_text.push(raw)
+                ctx.repl_tags.push(
+                    if ctx.pols[pi].leak_ok { 0 } else { pi + 1 })
             }
         }
         return (true, 0, "")
@@ -5087,6 +5269,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         ctx.repl_starts.push(starts[vt])
         ctx.repl_ends.push(ends[vend - 1])
         ctx.repl_text.push(repl)
+        ctx.repl_tags.push(0)
         if needle_searchable(orig) {
             ctx.needles.push(orig.clone())
             ctx.needle_pis.push(pi)
@@ -5122,6 +5305,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         ctx.repl_starts.push(starts[vt])
         ctx.repl_ends.push(ends[vend - 1])
         ctx.repl_text.push("0")
+        ctx.repl_tags.push(0)
         return (true, 0, "")
     }
     if !is_text_type(typ.clone()) {
@@ -5199,6 +5383,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     repl.push(pseudo)
     repl.push("'")
     ctx.repl_text.push(repl)
+    ctx.repl_tags.push(0)
     // final whole-file leak search needle: normalised decoded
     // bytes; leak_check_memory adds the canonical escaped
     // forms (v9). Very short values are not searchable.
@@ -5844,7 +6029,10 @@ fn ac_child(node_first: Vec<i64>, e_byte: Vec<u8>, e_to: Vec<u64>,
 struct Ac {
     fail_link: Vec<u64>, terminal: Vec<bool>, node_first: Vec<i64>,
     e_byte: Vec<u8>, e_to: Vec<u64>, e_next: Vec<i64>, state: u64,
-    term_len: Vec<u64>, term_pi: Vec<u64>
+    term_len: Vec<u64>, term_pi: Vec<u64>, term_multi: Vec<bool>
+    // term_multi: the same needle bytes are originals of more
+    // than one source column (v11) -- a scoped leak-ok for one
+    // source must not suppress it, attribution is ambiguous
 }
 
 // Needles carry their source policy index so a leak refusal
@@ -5857,6 +6045,7 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
     let terminal: Vec<bool> = [false]
     let term_len: Vec<u64> = [0]
     let term_pi: Vec<u64> = [0]
+    let term_multi: Vec<bool> = [false]
     let node_first: Vec<i64> = [-1]
     let e_byte: Vec<u8> = []
     let e_to: Vec<u64> = []
@@ -5875,6 +6064,7 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
                 terminal.push(false)
                 term_len.push(0)
                 term_pi.push(0)
+                term_multi.push(false)
                 node_first.push(-1)
                 e_next.push(node_first[node])
                 node_first[node] = e_byte.len().to_i64()
@@ -5885,10 +6075,14 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
         }
         if needles[ni].len() > 0 {
             terminal[node] = true
+            let npi = if ni < pis.len() { pis[ni] } else { 0 }
             if needles[ni].len() > term_len[node] {
                 term_len[node] = needles[ni].len()
-                term_pi[node] = if ni < pis.len() { pis[ni] }
-                                else { 0 }
+                term_pi[node] = npi
+                term_multi[node] = false
+            } else if needles[ni].len() == term_len[node]
+                && term_pi[node] != npi {
+                term_multi[node] = true
             }
         }
     }
@@ -5896,7 +6090,8 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
         return Ac { fail_link: fail_link, terminal: terminal,
                     node_first: node_first, e_byte: e_byte,
                     e_to: e_to, e_next: e_next, state: 0,
-                    term_len: term_len, term_pi: term_pi }
+                    term_len: term_len, term_pi: term_pi,
+                    term_multi: term_multi }
     }
     // failure links, breadth-first
     let queue: Vec<u64> = []
@@ -5932,6 +6127,12 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
             if term_len[target] > term_len[child] {
                 term_len[child] = term_len[target]
                 term_pi[child] = term_pi[target]
+                term_multi[child] = term_multi[target]
+            } else if term_len[target] == term_len[child]
+                && term_len[child] > 0
+                && (term_multi[target]
+                    || term_pi[target] != term_pi[child]) {
+                term_multi[child] = true
             }
             queue.push(child)
             ei = e_next[ei.to_u64()]
@@ -5940,16 +6141,17 @@ fn ac_build(needles: Vec<Vec<u8>>, pis: Vec<u64>) -> Ac {
     Ac { fail_link: fail_link, terminal: terminal,
          node_first: node_first, e_byte: e_byte, e_to: e_to,
          e_next: e_next, state: 0, term_len: term_len,
-         term_pi: term_pi }
+         term_pi: term_pi, term_multi: term_multi }
 }
 
 // Scan one chunk; state carries across chunks so needles split
 // over chunk boundaries are found. Returns (found, match_end,
-// match_len, source_pi) for the first match (hay[0] is at
-// absolute position base) and leaves state ready to resume.
+// match_len, source_pi, multi_source) for the first match
+// (hay[0] is at absolute position base) and leaves state
+// ready to resume.
 fn ac_scan_match(mut ac: Ac, hay: [u8], base: u64)
-        -> (bool, u64, u64, u64) {
-    if ac.fail_link.len() <= 1 { return (false, 0, 0, 0) }
+        -> (bool, u64, u64, u64, bool) {
+    if ac.fail_link.len() <= 1 { return (false, 0, 0, 0, false) }
     let node = ac.state
     for i in 0..hay.len() {
         let b = lower_byte(hay[i])
@@ -5966,15 +6168,16 @@ fn ac_scan_match(mut ac: Ac, hay: [u8], base: u64)
         if ac.terminal[node] {
             ac.state = node
             return (true, base + i + 1, ac.term_len[node],
-                    ac.term_pi[node])
+                    ac.term_pi[node], ac.term_multi[node])
         }
     }
     ac.state = node
-    (false, 0, 0, 0)
+    (false, 0, 0, 0, false)
 }
 
 fn ac_scan(mut ac: Ac, hay: [u8]) -> bool {
-    let (found, _end, _len, _pi) = ac_scan_match(mut ac, hay, 0)
+    let (found, _end, _len, _pi, _multi) = ac_scan_match(
+        mut ac, hay, 0)
     found
 }
 
@@ -6009,8 +6212,8 @@ fn boundary_ok_mem(hay: [u8], start: u64, end: u64) -> bool {
 // the message names column + count, never the value.
 fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                      pis0: Vec<u64>, span_starts: Vec<u64>,
-                     span_ends: Vec<u64>, pols: Vec<Pol>,
-                     decoded: bool)
+                     span_ends: Vec<u64>, span_tags: Vec<u64>,
+                     pols: Vec<Pol>, decoded: bool)
         -> (bool, str) {
     // expand each whole original to its canonical escaped
     // forms (v9), deduped per original by lower-case hash.
@@ -6063,22 +6266,35 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         let leaks: u64 = 0
         let first_pi: u64 = 0
         while off < out.len() && leaks < 100000 {
-            let (found, mend, mlen, mpi) = ac_scan_match(
+            let (found, mend, mlen, mpi, mmulti) = ac_scan_match(
                 mut ac, out[off..out.len()], off)
             if !found { break }
             off = mend
             let mstart = mend - mlen
             let in_span = false
+            let span_tag: u64 = 0
             for si in 0..span_starts.len() {
                 if mstart >= span_starts[si]
                     && mend <= span_ends[si] {
                     in_span = true
+                    span_tag = if si < span_tags.len() {
+                        span_tags[si]
+                    } else { 0 }
                     break
                 }
                 if span_starts[si] > mend { break }
             }
+            // span tag 0 = replacement / bare leak-ok (raw:
+            // suppress all) or plain kept value (decoded:
+            // counts); tag kept_pi+1 = scoped leak-ok kept
+            // value, suppressing only its named sources and
+            // never a multi-source original (v11)
+            let scoped_ok = in_span && span_tag > 0 && !mmulti
+                && leak_ok_allows(pols, span_tag - 1, mpi)
             if decoded && !in_span { continue }
-            if !decoded && in_span { continue }
+            if decoded && scoped_ok { continue }
+            if !decoded && in_span
+                && (span_tag == 0 || scoped_ok) { continue }
             if mlen < 8 && !boundary_ok_mem(out, mstart, mend) {
                 continue
             }
@@ -6098,7 +6314,17 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
             }
             msg.push(" leak_matches=")
             std.text.push_u64(mut msg, leaks)
-            msg.push(" (closed; mask that column too, or add leak-ok to the kept column only if the substring is legitimate there)")
+            if first_pi < pols.len() {
+                msg.push(" source_action=")
+                msg.push(action_name(pols[first_pi].action))
+            }
+            msg.push(" (closed; mask/null that kept column too, or scope the allowance with keep leak-ok=")
+            if first_pi < pols.len() {
+                msg.push(col_label(pols[first_pi].db.clone(),
+                                   pols[first_pi].table.clone(),
+                                   pols[first_pi].col.clone()))
+            }
+            msg.push(" on the kept column only if that source's values are legitimate there; bare leak-ok allows every source)")
             return (false, msg)
         }
     }
@@ -6134,6 +6360,7 @@ fn policy_summary(ctx: Ctx) -> str {
         summary.push("leak_search short4-7=word-boundary")
         summary.push(" long8+=substring spans=replacement+leak-ok")
         summary.push(" decoded-kept=transformed-values raw-needles")
+        summary.push(" sources=mask+marker+null+fixed")
         summary.push(" too_short_not_searched=counted per column\n")
     }
     for pi in 0..ctx.pols.len() {
@@ -6153,7 +6380,15 @@ fn policy_summary(ctx: Ctx) -> str {
                          else if ctx.pols[pi].action == 3 { "null" }
                          else { "marker" })
         }
-        if ctx.pols[pi].leak_ok { summary.push(" leak_ok=1") }
+        if ctx.pols[pi].leak_ok {
+            summary.push(" leak_ok=1")
+            summary.push(" (bare: every source allowed in")
+            summary.push(" this kept column)")
+        }
+        for si in 0..ctx.pols[pi].leak_ok_srcs.len() {
+            summary.push(" leak_ok_scoped=")
+            summary.push(ctx.pols[pi].leak_ok_srcs[si].clone())
+        }
         if ctx.pols[pi].action == 3 {
             // FK child null removes the relationship, it does
             // not preserve it (Dots seq 813): say so per column
@@ -6206,6 +6441,39 @@ fn policy_summary(ctx: Ctx) -> str {
         }
         summary.push("\n")
     }
+    // v11: every kept text column is named with the
+    // whole-value-only bound, so a part of a masked value
+    // standing in kept free text (Alice from Alice Example)
+    // is a receipted warning, not a silent pass
+    for pi in 0..ctx.pols.len() {
+        if ctx.pols[pi].action != 0 { continue }
+        let kept_text = false
+        for ci in 0..ctx.cols.len() {
+            let t = ctx.cols[ci].table
+            if t < ctx.tables.len()
+                && ctx.tables[t].db == ctx.pols[pi].db
+                && ctx.tables[t].name == ctx.pols[pi].table
+                && ctx.cols[ci].name == ctx.pols[pi].col {
+                let typ = ctx.cols[ci].typ.clone()
+                kept_text = is_text_type(typ.clone())
+                    || typ == "binary" || typ == "varbinary"
+                    || typ == "blob" || typ == "tinyblob"
+                    || typ == "mediumblob" || typ == "longblob"
+                break
+            }
+        }
+        if kept_text {
+            summary.push("warning kept_text=")
+            summary.push(col_label(ctx.pols[pi].db.clone(),
+                                   ctx.pols[pi].table.clone(),
+                                   ctx.pols[pi].col.clone()))
+            summary.push(" whole_value_leak_search_only")
+            summary.push(" (part of a masked/nulled/fixed")
+            summary.push(" value in this kept column is not")
+            summary.push(" caught; mask/null free text if")
+            summary.push(" parts matter)\n")
+        }
+    }
     for di in 0..ctx.dom_names.len() {
         summary.push("distinct domain=")
         summary.push(ctx.dom_names[di].clone())
@@ -6249,6 +6517,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         has_db: init_db != "",
         tables: [], cols: [], pols: pols, values_out: "",
         repl_starts: [], repl_ends: [], repl_text: [],
+        repl_tags: [],
         dom_names: [], dom_norm: [], dom_distinct: [],
         dom_fake_len: [],
         fk_child_db: [], fk_child_tbl: [], fk_child_col: [],
@@ -6257,6 +6526,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
         needles: [], needle_pis: [], kept_decoded: [],
+        kept_decoded_tags: [],
         key: key.clone(),
         snapshot: false, snap_lines: [], fk_grp: []
     }
@@ -6295,6 +6565,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
     let cursor: u64 = 0
     let out_span_starts: Vec<u64> = []
     let out_span_ends: Vec<u64> = []
+    let out_span_tags: Vec<u64> = []
     for ri in 0..ctx.repl_starts.len() {
         if ctx.repl_starts[ri] < cursor {
             return (false, ctx.repl_starts[ri],
@@ -6305,6 +6576,9 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         let rb = std.bytes.of_str(ctx.repl_text[ri].clone())
         for k in 0..rb.len() { out.push(rb[k]) }
         out_span_ends.push(out.len())
+        out_span_tags.push(if ri < ctx.repl_tags.len() {
+            ctx.repl_tags[ri]
+        } else { 0 })
         cursor = ctx.repl_ends[ri]
     }
     for k in cursor..data.len() { out.push(data[k]) }
@@ -6314,7 +6588,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
     // anywhere else refuses the whole run
     let (clean, leak_msg) = leak_check_memory(
         out, ctx.needles, ctx.needle_pis, out_span_starts,
-        out_span_ends, ctx.pols, false)
+        out_span_ends, out_span_tags, ctx.pols, false)
     if !clean {
         return (false, 0, leak_msg, stats, [], "")
     }
@@ -6334,7 +6608,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         }
         let (clean2, leak_msg2) = leak_check_memory(
             hay, ctx.needles, ctx.needle_pis, kstarts, kends,
-            ctx.pols, true)
+            ctx.kept_decoded_tags, ctx.pols, true)
         if !clean2 {
             return (false, 0, leak_msg2, stats, [], "")
         }
@@ -6972,40 +7246,55 @@ fn spill_record(mut s: Spill, domain_id: u64, flags: u64,
     spill_write(mut s, pseudo)
 }
 
-// Replacement spans (16-byte start/len records, output order):
-// a needle match fully inside a replacement is a substring of
-// the pseudonym itself, not a leak.
-fn span_record(mut pipe: Pipe, start: u64, len: u64)
+fn pipe_leak_ok_allows(pipe: Pipe, kept_pi: u64, src_pi: u64)
+        -> bool {
+    for i in 0..pipe.leak_ok_kept.len() {
+        if pipe.leak_ok_kept[i] == kept_pi
+            && pipe.leak_ok_src[i] == src_pi {
+            return true
+        }
+    }
+    false
+}
+
+// Replacement spans (24-byte start/len/tag records, output
+// order): a needle match fully inside a replacement is a
+// substring of the pseudonym itself, not a leak. Tag 0
+// suppresses every source (replacement / bare leak-ok kept
+// value); tag kept_pi+1 is a scoped leak-ok kept value and
+// suppresses only its named source columns (v11).
+fn span_record(mut pipe: Pipe, start: u64, len: u64, tag: u64)
         needs { std.sys.Fs } {
     if pipe.span_w.path == "" { return }
     let rec: Vec<u8> = []
     push_u64le(mut rec, start)
     push_u64le(mut rec, len)
+    push_u64le(mut rec, tag)
     spill_write(mut pipe.span_w, rec)
     pipe.span_count += 1
 }
 
 fn out_pos(o: Out) -> u64 { o.written + o.buf.len() }
 
-// Is [pos, pos+len) fully inside a recorded replacement span?
-// Binary search over the span file (random access, rare calls).
-fn span_contains(pipe: Pipe, pos: u64, len: u64) -> bool
-        needs { std.sys.Fs } {
-    if pipe.span_count == 0 || pipe.span_w.path == "" {
-        return false
-    }
-    let .Some(fd) = open_read(pipe.span_w.path.clone()) else {
-        return false
+// Is [pos, pos+len) fully inside a recorded span of the
+// 24-byte-record span file at path (count records)? Returns
+// (inside, tag). Binary search (random access, rare calls).
+fn span_file_contains(path: str, count: u64, pos: u64, len: u64)
+        -> (bool, u64) needs { std.sys.Fs } {
+    if count == 0 || path == "" { return (false, 0) }
+    let .Some(fd) = open_read(path.clone()) else {
+        return (false, 0)
     }
     let lo: u64 = 0
-    let hi = pipe.span_count
+    let hi = count
     let found = false
+    let tag: u64 = 0
     while lo < hi {
         let mid = (lo + hi) / 2
         let buf = std.bytes.Bytes.new()
-        let n = try { std.sys.Fs.read_at(fd, mid * 16, 16, mut buf)? }
+        let n = try { std.sys.Fs.read_at(fd, mid * 24, 24, mut buf)? }
                 catch { std.sys.IoError { .. } => 0 }
-        if n < 16 { break }
+        if n < 24 { break }
         let v = buf.view_of()
         let start = read_u64le(v, 0)
         let slen = read_u64le(v, 8)
@@ -7015,59 +7304,37 @@ fn span_contains(pipe: Pipe, pos: u64, len: u64) -> bool
             lo = mid + 1
         } else {
             found = pos >= start && pos + len <= start + slen
+            if found { tag = read_u64le(v, 16) }
             break
         }
     }
     close_quiet_fd(move fd)
-    found
+    (found, tag)
 }
 
-// Is [pos, pos+len) fully inside one decoded kept value?
-// Same binary search over the kept-span file (v10).
-fn kept_contains(pipe: Pipe, pos: u64, len: u64) -> bool
-        needs { std.sys.Fs } {
-    if pipe.kept_values == 0 || pipe.kept_span_w.path == "" {
-        return false
-    }
-    let .Some(fd) = open_read(pipe.kept_span_w.path.clone()) else {
-        return false
-    }
-    let lo: u64 = 0
-    let hi = pipe.kept_values
-    let found = false
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let buf = std.bytes.Bytes.new()
-        let n = try { std.sys.Fs.read_at(fd, mid * 16, 16, mut buf)? }
-                catch { std.sys.IoError { .. } => 0 }
-        if n < 16 { break }
-        let v = buf.view_of()
-        let start = read_u64le(v, 0)
-        let slen = read_u64le(v, 8)
-        if pos + len <= start {
-            hi = mid
-        } else if pos >= start + slen {
-            lo = mid + 1
-        } else {
-            found = pos >= start && pos + len <= start + slen
-            break
-        }
-    }
-    close_quiet_fd(move fd)
-    found
-}
-
-// Match suppression for the long-needle join: raw scan skips
-// matches inside replacement/leak-ok spans; decoded scan
-// (v10) suppresses matches NOT inside one kept value (a
-// needle spanning the separator between two values is not
-// a leak in either).
-fn span_suppresses(pipe: Pipe, pos: u64, len: u64) -> bool
-        needs { std.sys.Fs } {
+// Match suppression for the long-needle join. Raw scan: skip
+// matches inside a tag-0 span (replacement / bare leak-ok)
+// or inside a scoped leak-ok kept span whose named sources
+// include this needle's source (never for a multi-source
+// original). Decoded scan (v10): suppress matches NOT inside
+// one kept value (spanning the separator is not a leak) and
+// scoped-allowed matches inside one; a plain kept value
+// (tag 0) counts.
+fn span_suppresses(pipe: Pipe, pos: u64, len: u64, pi: u64,
+                   multi: bool) -> bool needs { std.sys.Fs } {
     if pipe.scan_decoded {
-        !kept_contains(pipe, pos, len)
+        let (inside, tag) = span_file_contains(
+            pipe.kept_span_w.path.clone(), pipe.kept_values,
+            pos, len)
+        if !inside { return true }
+        tag > 0 && !multi
+            && pipe_leak_ok_allows(pipe, tag - 1, pi)
     } else {
-        span_contains(pipe, pos, len)
+        let (inside, tag) = span_file_contains(
+            pipe.span_w.path.clone(), pipe.span_count, pos, len)
+        if !inside { return false }
+        tag == 0 || (!multi
+            && pipe_leak_ok_allows(pipe, tag - 1, pi))
     }
 }
 
@@ -7271,7 +7538,10 @@ struct Pipe {
     // names stage 8 needles, not 400k); past the cap the map is
     // dropped and duplicates spill as before
     short_seen: std.Map<Vec<u8>, u64>, short_dedup_off: bool,
-    pol_labels: Vec<str>, leak_span_skips: u64, debug_rss: bool,
+    pol_labels: Vec<str>, pol_actions: Vec<u64>,
+    leak_ok_kept: Vec<u64>, leak_ok_src: Vec<u64>,
+    has_scoped: bool,
+    leak_span_skips: u64, debug_rss: bool,
     needle_w: Spill, short_w: Spill, pseudo_w: Spill,
     // v10 decoded kept-value search: decoded transformed kept
     // values spill to kept_w (0 separator per value, span
@@ -7287,6 +7557,7 @@ struct Pipe {
     raw_short_dedup_off: bool, scan_decoded: bool,
     seed: str, counter: u64, work_dir: str,
     pend_starts: Vec<u64>, pend_ends: Vec<u64>, pend_text: Vec<str>,
+    pend_tags: Vec<u64>,
     key_buf: std.bytes.Bytes, inner_pad: Vec<u8>, outer_pad: Vec<u8>,
     span_w: Spill, span_count: u64,
     // disk budget (v4): cap on observed live temp+spill bytes,
@@ -7320,7 +7591,15 @@ fn leak_fail(mut pipe: Pipe, pi: u64, count: u64) -> bool {
     }
     msg.push(" leak_matches=")
     std.text.push_u64(mut msg, count)
-    msg.push(" (closed; mask that column too, or add leak-ok to the kept column only if the substring is legitimate there)")
+    if pi < pipe.pol_actions.len() {
+        msg.push(" source_action=")
+        msg.push(action_name(pipe.pol_actions[pi]))
+    }
+    msg.push(" (closed; mask/null that kept column too, or scope the allowance with keep leak-ok=")
+    if pi < pipe.pol_labels.len() {
+        msg.push(pipe.pol_labels[pi].clone())
+    }
+    msg.push(" on the kept column only if that source's values are legitimate there; bare leak-ok allows every source)")
     pipe_fail(mut pipe, 0, msg)
 }
 
@@ -7475,6 +7754,13 @@ fn stage_one_needle(mut pipe: Pipe, orig: [u8], pi: u64,
         // first names stage once however many rows carry them
         let key: Vec<u8> = []
         for k in 0..orig.len() { key.push(lower_byte(orig[k])) }
+        if pipe.has_scoped {
+            // dedup per (value, source): the same short
+            // original from two columns stages twice so the
+            // multi-source rule can see both (v11)
+            key.push(0)
+            push_u64le(mut key, pi)
+        }
         let seen = try {
             if raw_set {
                 pipe.raw_short_seen.index_of_slice(
@@ -7675,6 +7961,7 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
     let sr = sreader_new()
     let seen = std.Map.new<Vec<u8>, u64>()
     let seen_m = std.Map.new<Vec<u8>, u64>()
+    let seen_n = std.Map.new<Vec<u8>, u64>()
     let ok = true
     let tick: u64 = 0
     while true {
@@ -7744,9 +8031,28 @@ fn process_spill_leaf(path: str, mut pipe: Pipe, mut ctx: Ctx) -> bool
                 // row came first; the norm is lower-case and
                 // trimmed, and the search is case-insensitive.
                 // _bin/json/exact norms are the original bytes.
-                if flags % 4 >= 2
-                    && needle_searchable(
-                        sr.buf.view_of()[ns..ne]) {
+            }
+            // needle once per (distinct norm, source column):
+            // columns sharing a link domain share the distinct
+            // count above, but a scoped leak-ok for one of
+            // them must not suppress the other's original
+            if flags % 4 >= 2
+                && needle_searchable(sr.buf.view_of()[ns..ne]) {
+                pipe.key_buf.clear()
+                pipe.key_buf.push_byte((rec_pi % 256).to_u8())
+                pipe.key_buf.push_byte((rec_pi / 256).to_u8())
+                pipe.key_buf.push_bytes(
+                    norm_key_of(sr.buf.view_of()[ns..ne]))
+                let found_n = try {
+                    seen_n.index_of_slice(
+                        pipe.key_buf.view_of())?
+                    true
+                } catch { std.NotFound { .. } => false }
+                if !found_n {
+                    let key: Vec<u8> = []
+                    let kv = pipe.key_buf.view_of()
+                    for k in 0..kv.len() { key.push(kv[k]) }
+                    let _i = seen_n.insert(move key, 1)
                     if !stage_needle(mut pipe,
                                      sr.buf.view_of()[ns..ne],
                                      rec_pi) {
@@ -8076,6 +8382,7 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
         } else { pipe.span_count == 0 }
         let cur_start: u64 = 0
         let cur_end: u64 = 0
+        let cur_tag: u64 = 0
         let has_cur = false
         let buf = std.bytes.Bytes.new()
         let file_pos: u64 = 0
@@ -8094,7 +8401,8 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
             file_pos += n
             let off: u64 = 0
             while off < n && leaks < 100000 {
-                let (found, match_end, match_len, match_pi) =
+                let (found, match_end, match_len, match_pi,
+                     match_multi) =
                     ac_scan_match(mut ac, buf.view_of()[off..n],
                                   chunk_base + off)
                 if !found { break }
@@ -8102,7 +8410,7 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                 let match_start = match_end - match_len
                 while !span_eof
                     && (!has_cur || cur_end < match_end) {
-                    while span_buf.len() - span_off < 16
+                    while span_buf.len() - span_off < 24
                         && !span_eof {
                         if span_off > 131072 {
                             span_buf.consume(span_off)
@@ -8120,7 +8428,7 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                             span_file_pos += sn
                         }
                     }
-                    if span_buf.len() - span_off < 16 {
+                    if span_buf.len() - span_off < 24 {
                         span_eof = true
                         break
                     }
@@ -8128,17 +8436,24 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                     cur_start = read_u64le(sv, span_off)
                     cur_end = cur_start
                         + read_u64le(sv, span_off + 8)
-                    span_off += 16
+                    cur_tag = read_u64le(sv, span_off + 16)
+                    span_off += 24
                     has_cur = true
                 }
                 let in_span = has_cur && match_start >= cur_start
                     && match_end <= cur_end
+                let scoped_ok = in_span && cur_tag > 0
+                    && !match_multi
+                    && pipe_leak_ok_allows(pipe, cur_tag - 1,
+                                           match_pi)
                 if pipe.scan_decoded && !in_span {
                     // crossing the separator between two kept
                     // values: not inside either, not a leak
                     continue
                 }
-                if !pipe.scan_decoded && in_span {
+                if pipe.scan_decoded && scoped_ok { continue }
+                if !pipe.scan_decoded && in_span
+                    && (cur_tag == 0 || scoped_ok) {
                     pipe.leak_span_skips += 1
                     continue
                 }
@@ -8437,6 +8752,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
         } else { pipe.span_count == 0 }
         let cur_start: u64 = 0
         let cur_end: u64 = 0
+        let cur_tag: u64 = 0
         let has_cur = false
         let recs: Vec<NeedleRec> = []
         let rec_bytes: u64 = 0
@@ -8485,20 +8801,26 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
         // prefix, 28 s exact join before this, v7)
         let short_map = std.Map.new<Vec<u8>, u64>()
         let short_pis: Vec<u64> = []
+        let short_multi: Vec<bool> = []
         if prefix_len == 4 {
             for ri in 0..recs.len() {
                 let key: Vec<u8> = []
                 for k in 0..recs[ri].orig.len() {
                     key.push(lower_byte(recs[ri].orig[k]))
                 }
-                let present = try {
+                let idx_opt = try {
                     short_map.index_of_slice(key[0..key.len()])?
-                    true
-                } catch { std.NotFound { .. } => false }
-                if !present {
+                } catch { std.NotFound { .. } =>
+                    18446744073709551615 }
+                if idx_opt == 18446744073709551615 {
                     let _i = short_map.insert(move key,
                                               short_pis.len())
                     short_pis.push(recs[ri].pi)
+                    short_multi.push(false)
+                } else if short_pis[idx_opt] != recs[ri].pi {
+                    // same short original, several sources:
+                    // never scoped-suppressed (v11)
+                    short_multi[idx_opt] = true
                 }
             }
         }
@@ -8551,7 +8873,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                     // the shortest possible match end
                     while !span_eof
                         && (!has_cur || cur_end < pos_c + 4) {
-                        while span_buf.len() - span_off < 16
+                        while span_buf.len() - span_off < 24
                             && !span_eof {
                             if span_off > 131072 {
                                 span_buf.consume(span_off)
@@ -8569,7 +8891,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                                 span_file_pos += sn
                             }
                         }
-                        if span_buf.len() - span_off < 16 {
+                        if span_buf.len() - span_off < 24 {
                             span_eof = true
                             break
                         }
@@ -8577,7 +8899,8 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         cur_start = read_u64le(sv, span_off)
                         cur_end = cur_start
                             + read_u64le(sv, span_off + 8)
-                        span_off += 16
+                        cur_tag = read_u64le(sv, span_off + 16)
+                        span_off += 24
                         has_cur = true
                     }
                     let segv = seg.view_of()
@@ -8598,9 +8921,16 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         let mpi = short_pis[idx_opt]
                         let in_span = has_cur && pos_c >= cur_start
                             && pos_c + mlen <= cur_end
+                        let scoped_ok = in_span && cur_tag > 0
+                            && !short_multi[idx_opt]
+                            && pipe_leak_ok_allows(
+                                pipe, cur_tag - 1, mpi)
                         if pipe.scan_decoded && !in_span {
                             // spans two kept values: not a leak
-                        } else if !pipe.scan_decoded && in_span {
+                        } else if pipe.scan_decoded && scoped_ok {
+                            // scoped allowance for this source
+                        } else if !pipe.scan_decoded && in_span
+                            && (cur_tag == 0 || scoped_ok) {
                             pipe.leak_span_skips += 1
                         } else if boundary_ok_file(
                                 out_fd, pos_c, pos_c + mlen,
@@ -8637,7 +8967,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                     while !span_eof
                         && (!has_cur
                             || cur_end < pos_c + recs[j].olen) {
-                        while span_buf.len() - span_off < 16
+                        while span_buf.len() - span_off < 24
                             && !span_eof {
                             if span_off > 131072 {
                                 span_buf.consume(span_off)
@@ -8655,7 +8985,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                                 span_file_pos += sn
                             }
                         }
-                        if span_buf.len() - span_off < 16 {
+                        if span_buf.len() - span_off < 24 {
                             span_eof = true
                             break
                         }
@@ -8663,14 +8993,22 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         cur_start = read_u64le(sv, span_off)
                         cur_end = cur_start
                             + read_u64le(sv, span_off + 8)
-                        span_off += 16
+                        cur_tag = read_u64le(sv, span_off + 16)
+                        span_off += 24
                         has_cur = true
                     }
                     let in_span = has_cur && pos_c >= cur_start
                         && pos_c + recs[j].olen <= cur_end
+                    let scoped_ok = in_span && cur_tag > 0
+                        && pipe_leak_ok_allows(pipe, cur_tag - 1,
+                                               recs[j].pi)
                     if pipe.scan_decoded && !in_span {
                         // spans two kept values: not a leak
-                    } else if !pipe.scan_decoded && in_span {
+                    } else if pipe.scan_decoded && scoped_ok {
+                        // scoped allowance for this source;
+                        // other-source recs still evaluated
+                    } else if !pipe.scan_decoded && in_span
+                        && (cur_tag == 0 || scoped_ok) {
                         pipe.leak_span_skips += 1
                     } else if recs[j].olen >= 8
                         || boundary_ok_file(out_fd, pos_c,
@@ -8833,7 +9171,8 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                             out_fd, pos_c, huge[j].olen,
                             huge[j].hash.clone()) {
                         if span_suppresses(pipe, pos_c,
-                                         huge[j].olen) {
+                                         huge[j].olen,
+                                         huge[j].pi, false) {
                             if !pipe.scan_decoded {
                                 pipe.leak_span_skips += 1
                             }
@@ -8983,19 +9322,28 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                 map.index_of_slice(key[0..key.len()])?
             } catch { std.NotFound { .. } => 18446744073709551615 }
             if idx_opt == 18446744073709551615 { continue }
+            // every record whose bytes match is evaluated:
+            // the same value from several source columns
+            // must not hide behind one scoped allowance (v11)
+            let cand_matched = false
+            let cand_leak = false
+            let cand_pi: u64 = 0
             for gj in 0..groups[idx_opt].len() {
                 let rec = recs[groups[idx_opt][gj]]
                 if output_matches(out_fd, pos_c, rec.orig.clone()) {
-                    if span_suppresses(pipe, pos_c, mlen) {
-                        if !pipe.scan_decoded {
-                            pipe.leak_span_skips += 1
-                        }
-                    } else {
-                        if leaks == 0 { first_pi = rec.pi }
-                        leaks += 1
+                    cand_matched = true
+                    if !span_suppresses(pipe, pos_c, mlen,
+                                        rec.pi, false) {
+                        if !cand_leak { cand_pi = rec.pi }
+                        cand_leak = true
                     }
-                    break
                 }
+            }
+            if cand_leak {
+                if leaks == 0 { first_pi = cand_pi }
+                leaks += 1
+            } else if cand_matched && !pipe.scan_decoded {
+                pipe.leak_span_skips += 1
             }
         }
         close_quiet_fd(move cfd)
@@ -9139,14 +9487,16 @@ struct ColPlan {
     pi: u64, action: u64, typ: str, label: str, dom_id: u64,
     norm_class: u64, domain: str, col_len: u64, has_policy: bool,
     values_prefix: str, fake_len: u64, fixed_val: str,
-    leak_ok: bool, scale: u64, unsigned: bool
+    leak_ok: bool, leak_scoped: bool, scale: u64,
+    unsigned: bool
 }
 
 fn plan_dummy() -> ColPlan {
     ColPlan { pi: 0, action: 0, typ: "", label: "", dom_id: 0,
               norm_class: 2, domain: "", col_len: 0,
               has_policy: false, values_prefix: "", fake_len: 31,
-              fixed_val: "", leak_ok: false, scale: 0,
+              fixed_val: "", leak_ok: false,
+              leak_scoped: false, scale: 0,
               unsigned: false }
 }
 
@@ -9173,7 +9523,7 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
             label: label, dom_id: 0, norm_class: 0, domain: "",
             col_len: ctx.cols[cidx].len, has_policy: false,
             values_prefix: values_prefix, fake_len: 31,
-            fixed_val: "", leak_ok: false,
+            fixed_val: "", leak_ok: false, leak_scoped: false,
             scale: ctx.cols[cidx].scale,
             unsigned: ctx.cols[cidx].unsigned
         })
@@ -9222,6 +9572,7 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
         fake_len: ctx.pols[pi].fake_len,
         fixed_val: ctx.pols[pi].fixed_val.clone(),
         leak_ok: ctx.pols[pi].leak_ok,
+        leak_scoped: ctx.pols[pi].leak_ok_srcs.len() > 0,
         scale: ctx.cols[cidx].scale,
         unsigned: ctx.cols[cidx].unsigned
     })
@@ -9373,6 +9724,9 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 push_u64le(mut rec, pipe.kept_bytes
                            + pipe.kept_values)
                 push_u64le(mut rec, kdec.len())
+                push_u64le(mut rec,
+                           if plan.leak_scoped { pi + 1 }
+                           else { 0 })
                 spill_write(mut pipe.kept_span_w, rec)
                 spill_write(mut pipe.kept_w, kdec)
                 let sep: [u8; 1] = [0]
@@ -9386,7 +9740,11 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 pipe.kept_bytes += kdec.len()
             }
         }
-        if plan.action == 0 && plan.leak_ok && vkind != 2 {
+        if plan.action == 0 && vkind != 2
+            && (plan.leak_ok || plan.leak_scoped) {
+            // tag 0 = bare leak-ok (every source), tag pi+1 =
+            // scoped leak-ok (named sources only, v11)
+            let tag = if plan.leak_ok { 0 } else { pi + 1 }
             if collect_repl {
                 let raw = (try std.text.from_utf8_slice(
                     vbytes)).ok() ?? ""
@@ -9394,9 +9752,11 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                     pipe.pend_starts.push(span_start)
                     pipe.pend_ends.push(span_end)
                     pipe.pend_text.push(raw)
+                    pipe.pend_tags.push(tag)
                 }
             } else {
-                span_record(mut pipe, out_pos(out), vbytes.len())
+                span_record(mut pipe, out_pos(out),
+                            vbytes.len(), tag)
             }
         }
         if !collect_repl { out_write(mut out, fd_out, vbytes) }
@@ -9462,8 +9822,9 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
             pipe.pend_starts.push(span_start)
             pipe.pend_ends.push(span_end)
             pipe.pend_text.push(repl)
+            pipe.pend_tags.push(0)
         } else {
-            span_record(mut pipe, out_pos(out), repl.len())
+            span_record(mut pipe, out_pos(out), repl.len(), 0)
             out_write_str(mut out, fd_out, repl)
         }
         if out.failed {
@@ -9503,8 +9864,9 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
             pipe.pend_starts.push(span_start)
             pipe.pend_ends.push(span_end)
             pipe.pend_text.push("0")
+            pipe.pend_tags.push(0)
         } else {
-            span_record(mut pipe, out_pos(out), 1)
+            span_record(mut pipe, out_pos(out), 1, 0)
             out_write_str(mut out, fd_out, "0")
         }
         if out.failed {
@@ -9628,8 +9990,9 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
         pipe.pend_starts.push(span_start)
         pipe.pend_ends.push(span_end)
         pipe.pend_text.push(repl)
+        pipe.pend_tags.push(0)
     } else {
-        span_record(mut pipe, out_pos(out), pseudo.len() + 2)
+        span_record(mut pipe, out_pos(out), pseudo.len() + 2, 0)
         out_write_str(mut out, fd_out, "'")
         out_write_str(mut out, fd_out, pseudo)
         out_write_str(mut out, fd_out, "'")
@@ -10014,6 +10377,7 @@ fn process_set_insert(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     pipe.pend_starts.clear()
     pipe.pend_ends.clear()
     pipe.pend_text.clear()
+    pipe.pend_tags.clear()
     let b = stmt.kinds.len()
     let pos = next_m(stmt.kinds, kw_pos + 1, b)
     let seen_cols: Vec<u64> = []
@@ -10094,7 +10458,10 @@ fn process_set_insert(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 return false
             }
             span_record(mut pipe, out_pos(out),
-                        pipe.pend_text[i].len())
+                        pipe.pend_text[i].len(),
+                        if i < pipe.pend_tags.len() {
+                            pipe.pend_tags[i]
+                        } else { 0 })
             if !copy_bytes_out(mut pipe, fd_out, mut out,
                                std.bytes.of_str(
                                    pipe.pend_text[i].clone())) {
@@ -10753,10 +11120,24 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
     }
     let fd_out = fd_out_opt
     let pol_labels: Vec<str> = []
+    let pol_actions: Vec<u64> = []
+    let leak_ok_kept: Vec<u64> = []
+    let leak_ok_src: Vec<u64> = []
     for pi in 0..pols.len() {
         pol_labels.push(col_label(pols[pi].db.clone(),
                                   pols[pi].table.clone(),
                                   pols[pi].col.clone()))
+        pol_actions.push(pols[pi].action)
+    }
+    for pi in 0..pols.len() {
+        for si in 0..pols[pi].leak_ok_srcs.len() {
+            for pj in 0..pols.len() {
+                if pol_labels[pj] == pols[pi].leak_ok_srcs[si] {
+                    leak_ok_kept.push(pi)
+                    leak_ok_src.push(pj)
+                }
+            }
+        }
     }
     let pipe = Pipe {
         mode: mode, stats: [0, 0, 0, 0, 0, 0, 0, 0],
@@ -10767,6 +11148,9 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         needle_spilled: false, needle_total: 0,
         short_seen: std.Map.new<Vec<u8>, u64>(),
         short_dedup_off: false, pol_labels: pol_labels,
+        pol_actions: pol_actions,
+        leak_ok_kept: leak_ok_kept, leak_ok_src: leak_ok_src,
+        has_scoped: leak_ok_kept.len() > 0,
         leak_span_skips: 0, debug_rss: debug_rss_flag,
         needle_w: spill_new(""), short_w: spill_new(""),
         pseudo_w: spill_new(""),
@@ -10780,6 +11164,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         seed: seed.clone(), counter: 0,
         work_dir: work_dir.clone(),
         pend_starts: [], pend_ends: [], pend_text: [],
+        pend_tags: [],
         key_buf: std.bytes.Bytes.new(),
         inner_pad: [], outer_pad: [],
         span_w: spill_new(""), span_count: 0,
@@ -10858,6 +11243,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         cur_db: init_db.clone(), has_db: init_db != "",
         tables: [], cols: [], pols: pols, values_out: "",
         repl_starts: [], repl_ends: [], repl_text: [],
+        repl_tags: [],
         dom_names: [], dom_norm: [], dom_distinct: [],
         dom_fake_len: [],
         fk_child_db: [], fk_child_tbl: [], fk_child_col: [],
@@ -10866,6 +11252,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
         needles: [], needle_pis: [], kept_decoded: [],
+        kept_decoded_tags: [],
         key: key.clone(),
         snapshot: snapshot, snap_lines: [], fk_grp: []
     }
@@ -11137,13 +11524,13 @@ fn report_stats(stats: Vec<u64>, nbytes: u64) needs { std.sys.Stdio } {
 }
 
 fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: mask [--chunk N|--split K] IN.sql OUT.sql")
+    std.sys.Stdio.eprintln("usage: mask [--chunk N|--split K] --copy IN.sql OUT.sql   (identical UNMASKED copy; explicit only)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --check IN.sql")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --values IN.sql")
     std.sys.Stdio.eprintln("       mask --snapshot IN.sql   (Delta v3 stream: schema lines incl. defaults/indexes/enum/set/auto_increment + typed values + completion receipt)")
     std.sys.Stdio.eprintln("       mask [--chunk N|--split K] --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --lex-only IN.sql   (lexer profile probe)")
-    std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
+    std.sys.Stdio.eprintln("       mask --disk-budget BYTES [--copy IN.sql OUT.sql | --mask POLICY IN.sql OUT.sql | --values IN.sql | --snapshot IN.sql]")
     std.sys.Stdio.eprintln("normal mode streams with bounded memory; --chunk/--split use the in-memory diagnostic pipeline")
     std.sys.Stdio.eprintln("       mask --key-file KEYFILE --mask POLICY IN.sql OUT.sql")
     std.sys.Stdio.eprintln("       mask --database NAME --mask POLICY IN.sql OUT.sql  (dump without USE)")
@@ -11151,14 +11538,15 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("mask key: --key-file (0600/0400 file) or BLOOD_MASK_KEY env, at least 32 bytes, never a CLI value")
     std.sys.Stdio.eprintln("key length is not entropy: use 32+ random bytes (e.g. openssl rand -hex 32), not a passphrase")
     std.sys.Stdio.eprintln("one key per recipient: dumps sharing a key_id (32 hex) can be matched row for row")
-    std.sys.Stdio.eprintln("policy: keep [leak-ok] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
+    std.sys.Stdio.eprintln("policy: keep [leak-ok | leak-ok=`db`.`table`.`column` ...] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
     std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML/JSON-inner mixed encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
-    std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); leak-ok switches the search off for that whole kept column -- masking/nulling the free text is safer")
+    std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); bare leak-ok switches the search off for that whole kept column, leak-ok=`db`.`table`.`column` scopes it to that one source column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")
-    std.sys.Stdio.eprintln("leak-ok names one kept column whose values may contain a masked original; keep-meta lets COMMENT/enum metadata on a masked column pass")
+    std.sys.Stdio.eprintln("leak-ok names one kept column whose values may contain a masked original; scoped leak-ok= allows only that source column's originals there, other sources still refuse; keep-meta lets COMMENT/enum metadata on a masked column pass")
+    std.sys.Stdio.eprintln("plain IN.sql OUT.sql refuses: use --copy for an identical unmasked copy or --mask POLICY to mask; the receipt lists every kept text column (whole-value leak search only, parts of masked values are not caught)")
     std.sys.Stdio.eprintln("collation migration: compare receipt norm classes; migrating collation can merge/split groups, joins not guaranteed preserved")
     std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom <=12MiB adaptive; beyond a cap the run refuses")
     std.sys.Stdio.eprintln("BLOOD_MASK_DEBUG_RSS=1 prints phase VmHWM to stderr (memory breakdown)")
@@ -11283,10 +11671,17 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         policy_path = rest[1].clone()
         in_path = rest[2].clone()
         out_path = rest[3].clone()
-    } else if rest.len() == 2 {
+    } else if rest.len() == 3 && rest[0] == "--copy" {
         mode = 0
-        in_path = rest[0].clone()
-        out_path = rest[1].clone()
+        in_path = rest[1].clone()
+        out_path = rest[2].clone()
+    } else if rest.len() == 2 && rest[0].len() > 0
+        && rest[0][0..1].clone() != "-" {
+        // v11: a bare IN OUT used to write an identical
+        // unmasked copy with rc 0 -- a forgotten --mask
+        // shipped the original. Refuse, naming both modes.
+        std.sys.Stdio.eprintln("error: plain IN.sql OUT.sql would write an identical UNMASKED copy (closed; use --copy IN.sql OUT.sql for an explicit unmasked copy, or --mask POLICY IN.sql OUT.sql to mask)")
+        return 2
     } else {
         usage()
         return 2
@@ -11417,9 +11812,13 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         if dbg is .Some(v) {
             if v == "1" { debug_flag = true }
         }
-        return run_stream(mode, in_path, out_path, move pols, key,
-                          disk_budget_arg, init_db, debug_flag,
-                          snapshot)
+        let rc = run_stream(mode, in_path, out_path, move pols,
+                            key, disk_budget_arg, init_db,
+                            debug_flag, snapshot)
+        if mode == 0 && rc == 0 {
+            std.sys.Stdio.eprintln("warning: --copy wrote an identical UNMASKED copy; no masking was performed (use --mask POLICY to mask)")
+        }
+        return rc
     }
     if snapshot {
         std.sys.Stdio.eprintln("error: --snapshot needs the streaming pipeline (no --chunk/--split)")
@@ -11471,6 +11870,9 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln(text)
     }
     report_stats(stats, data.len())
+    if mode == 0 {
+        std.sys.Stdio.eprintln("warning: --copy wrote an identical UNMASKED copy; no masking was performed (use --mask POLICY to mask)")
+    }
     0
 }
 

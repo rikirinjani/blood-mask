@@ -1108,3 +1108,92 @@ HMAC prefix stays blood-mask/v6: v6-v10 fakes join; the
   refuses closed naming --disk-budget rather than exceeding
   silently. Views/triggers/routines, GTID_PURGED, drop
   disposition still refuse/not implemented; lint not cleaned.
+
+## Round 11 — explicit --copy, kept-text receipt, scoped leak-ok (2026-12-27)
+
+External review, all five points reproduced first: plain
+`IN OUT` wrote an identical unmasked copy at rc 0 with no
+warning; a part-value (`Alice` from `Alice Example`) in a
+kept note passed silently; nulled `born` / fixed phone
+originals in a kept note refused (judged correct -- a nulled
+date standing in free text is a leak -- but bare `leak-ok`
+was too broad an escape); README still described the
+snapshot as Delta v2; README had no what/how/can't up top.
+
+### What was built
+
+- Plain `IN.sql OUT.sql` (streaming and `--chunk`) refuses
+  rc 2 naming `--copy` and `--mask`, sentinel untouched.
+  `--copy IN OUT` is the explicit identical-copy mode and
+  warns on success that no masking was performed. gate.py
+  round-trip/negatives now run `--copy`.
+- Receipt lists every kept text/binary column as
+  `warning kept_text=`db`.`t`.`c`
+  whole_value_leak_search_only (...)`, so the part-value
+  bound is per-column and visible, not only in README/help.
+- Null/fixed/marker originals stay leak-searched; refusals
+  now carry `source_action=mask|marker|null|fixed` and
+  suggest the scoped allowance for that source.
+- Scoped `keep leak-ok=`db`.`table`.`column`` (unquoted
+  `db.table.column` also parses; repeatable; never mixed
+  with bare leak-ok; source must be a mask/marker/null/
+  fixed policy column, else policy-parse refusal). Span
+  records grew 16 -> 24 bytes with a tag (0 = replacement /
+  bare leak-ok, kept_pi+1 = scoped kept value) in both the
+  raw-output and decoded-kept span files, and the in-memory
+  pipeline carries parallel tags; every scan path (AC,
+  short Bloom, long length+hash join, huge needles, decoded)
+  suppresses only named sources inside that kept column.
+  A value that is an original of several source columns is
+  never scoped-suppressed: AC terminals and the short-Bloom
+  map carry a multi-source flag, short-needle dedup keys by
+  (value, source) when a scoped allowance exists, distinct
+  needle staging is per (norm, source column) so link-domain
+  siblings cannot hide behind each other, and the long join
+  evaluates every matching record instead of breaking at
+  the first. Bare `keep leak-ok` remains, receipted
+  `leak_ok=1 (bare: every source ...)`; scoped allowances
+  receipt as `leak_ok_scoped=`db`.`t`.`c``.
+- README: What/How/Can't at the top; snapshot section
+  rewritten to the Delta v3 stream the binary already emits
+  (`!blood-delta-stream 3`, `!schema ... <indexes>`,
+  type descriptors with enum/set members, auto_increment and
+  DEFAULT fingerprints, `!receipt 3 parser=blood-mask/9`,
+  not-modelled list). main.blood not split.
+- HMAC prefix stays blood-mask/v6; fakes join with v6-v10.
+
+### Gate results
+
+- blood check ok; blood test 24/24; gate 20+14, gate2
+  55/55, gate3 30/30, gate4 21/21, gate5 30/30, gate6
+  23/23, gate7 32/32, gate8 17/17, gate9 35/35, gate10
+  25/25, gate11 **39/39** -- plain/chunk refusal + sentinel,
+  --copy identical + warning (both pipelines), Alice part
+  passes with note+city kept_text warnings (not id), whole
+  value / nulled born / fixed phone refuse with
+  source_action, scoped born passes while phone still
+  refuses (streaming, --chunk, INSERT SET, decoded hex
+  note), unquoted + two-source scoped pass, wrong-source /
+  mixed / duplicate / keep-source / unknown / malformed /
+  on-mask scoped policies refuse at parse, multi-source
+  long and short values not scoped-suppressed, 30k spilled
+  long needles and 60k short codes (Bloom) scoped pass with
+  one-leak variants refusing, snapshot v3 descriptors
+  decoded and checked, README top + v3 checks, no work-dir
+  leftovers.
+
+### Failed / untested / not taken (v11)
+
+- No local MariaDB/MySQL load gate (unchanged); no new
+  server fixture -- CLI/policy/receipt change, masked output
+  bytes for existing policies unchanged.
+- Part-of-value copies remain uncaught by design; now
+  receipted per kept text column instead of only documented.
+- Span records are 24 bytes (was 16): span spill grows by
+  half; disk estimate unchanged and live-counted, crafted
+  shapes past the estimate still refuse naming
+  --disk-budget. Distinct-needle staging per source column
+  can stage the same norm once per link-domain sibling
+  column (bounded by policy size, spill-counted).
+- Bare leak-ok kept for compatibility; deprecating it is a
+  reviewer/Yda call, not taken here. Lint advice not cleaned.
