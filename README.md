@@ -57,8 +57,12 @@ warning for every kept text column.
   writes nothing and leaves an existing output untouched.
 - Short originals (1-3 bytes) cannot be searched (counted
   `too_short_not_searched=`); 4-7 byte originals inside a
-  longer word are not caught; percent/HTML encodings and
-  some comment/DDL copies are searched raw/canonical only.
+  longer word are not caught; percent/HTML encodings are
+  not decoded and some comment/DDL copies are searched
+  raw/canonical only. Kept text that is not a whole valid
+  JSON document is whole-text JSON-unescaped and searched,
+  which can false-refuse a literal backslash escape in
+  plain text (`C:\nanna` against a masked `Anna`).
   Header lines naming the source host/database are copied
   as they are -- check them before sharing.
 - `--chunk`/`--split` are an in-memory split-invariance
@@ -107,6 +111,7 @@ python3 gate12.py                     # scoped suffix bypass, disk estimate/Bloo
 python3 gate13.py                     # disk double-count 1.1-1.4M rows, trailing-space trimmed all actions, kept-JSON decoded strings, uncapped estimate
 python3 gate14.py                     # JSON member names, kept TEXT JSON object/array decoding, scoped independence, Bloom cap
 python3 gate15.py                     # ASCII-only JSON needle (nested/JSON-lines/truncated/log-prefix), hit=member_name|value, snapshot view/trigger surrounding lines
+python3 gate16.py                     # whole-text JSON unescape (log/JSON-lines/truncated/JSON-in-JSON/form, short+accented), iterative JSON depth 99/100/101/500 + json_depth_over_limit receipt
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
@@ -427,7 +432,10 @@ escaped backtick):
 - NULL stays NULL; empty string and the string `'NULL'` are
   pseudonymised (distinct pseudonyms). JSON columns mask
   whole-column only: the original must be valid JSON (else
-  refusal), the fake is a valid JSON string (`"m-..."`, or
+  refusal; validity is checked iteratively, so a valid
+  document nested deeper than 100 masks like any other and
+  is not mistaken for malformed), the fake is a valid JSON
+  string (`"m-..."`, or
   `"MARKER"`), SQL NULL stays NULL and JSON `null` is masked.
   MariaDB's dump form (`longtext ... CHECK (json_valid(col))`,
   exactly that CHECK on its own column) is read as JSON and
@@ -466,7 +474,9 @@ escaped backtick):
   every other hit -- a JSON string value
   (`{"buyer":"Price"}`), plain kept text, a comment/DDL copy,
   or a key inside malformed/nested JSON text that was not
-  decoded as a document -- says `hit=value`.
+  decoded as a document -- says `hit=value`. A member name
+  in a valid document nested deeper than 100 still says
+  `hit=member_name` (see the depth receipt below).
   Null/fixed/marker originals are searched on purpose: a
   nulled birth date or a fixed phone number still standing in
   a kept note is a leak, and common values are handled with
@@ -497,9 +507,10 @@ escaped backtick):
   U+FFFF, hex digits compared without case, plus the `\/`
   variant when the original contains a slash; a pure-ASCII
   original stages nothing extra), so a mixed-escape or hex
-  kept note spelling an original refuses, while a decoded
-  literal backslash-n does not false-match a newline
-  original; a match must lie inside one kept value. That
+  kept note spelling an original refuses; a match must lie
+  inside one kept value. (In non-document kept text the
+  whole-text unescape below can false-match a literal
+  backslash-n against a newline original -- safe side.) That
   ASCII-only needle is searched in the SQL-decoded kept
   value and in every JSON-decoded string, so a JSON-escaped
   non-ASCII copy refuses however the surrounding text is
@@ -529,21 +540,45 @@ escaped backtick):
   hand-made files only) and to a kept text value whose
   first non-whitespace byte is `{` or `[` and which is a
   whole valid JSON document, searched in addition to the
-  raw form. Escape levels are distinguished: a short
-  original after a `\u201c` or `\r` escape refuses, while
-  `\u0042Anna` (decodes to the longer word `BAnna`) and a
-  literal escaped backslash-n pass. Malformed JSON (in a
-  JSON column or in text) is not decoded as a document and
-  keeps the raw/canonical result, which still refuses a raw
-  copy; a JSON scalar or bare `\u` escapes in a text column
-  are likewise not decoded as a document -- the `kept_text`
-  receipt warning states this bound -- apart from the
-  ASCII-only JSON form above, which is searched in the
-  SQL-decoded kept value in all of those shapes. A copy that
-  mixes raw non-ASCII bytes with `\u` escapes for other
-  characters of the same original in such a shape is not
-  caught by that needle (the whole-valid-JSON decoding above
-  still catches it there). Bare `keep leak-ok` columns are
+  raw form, at any nesting depth: the JSON validity check
+  is iterative, so a valid document nested deeper than 100
+  (a value inside 101 or 500 arrays, a member name that
+  deep) is decoded and searched exactly like a shallow
+  one, member-name attribution included, and the receipt
+  counts such kept values as
+  `warning json_depth_over_limit=N` -- valid-but-deep is
+  distinguished from malformed JSON, which is never
+  counted there. Escape levels inside a valid document
+  are distinguished: a short original after a `\u201c` or
+  `\r` escape refuses, while `\u0042Anna` (decodes to the
+  longer word `BAnna`) and a literal escaped backslash-n
+  (`{"t":"\\nAnna"}`) pass. Kept text that is not such a
+  document -- a log prefix
+  (`app.ERROR: mail failed {"body": "Hello,\nAnna"}`), one
+  JSON document per line (JSON-lines), JSON truncated by
+  the column length, `payload={...}`, a BOM prefix,
+  form data (`body=Hello,\nAnna&x=1`), malformed JSON, or a
+  JSON scalar / bare `\u` escapes in a text column -- is
+  not decoded as a document either, but its SQL-decoded
+  text is whole-text JSON-unescaped without a validity
+  check (up to 3 passes, each searched as `hit=value`),
+  and a decoded JSON string that itself carries JSON text
+  (JSON-in-JSON) gets the same whole-text passes, so a
+  short original (4-7 bytes, accented names included)
+  after a `\n`, `\r` or `\t` escape refuses in all of
+  those shapes, plain and `--chunk`, while the same
+  shapes with a different name pass. That approximation
+  can false-refuse: `C:\nanna` as plain kept text
+  unescapes to a newline before `anna` and refuses a
+  masked `Anna` (the safe side; scope it with `leak-ok=`
+  or mask/null the column). The `kept_text` receipt
+  warning states this bound. A copy that mixes raw
+  non-ASCII bytes with `\u` escapes for other characters
+  of the same original in such a shape is caught by the
+  whole-text unescape when the escape creates the
+  boundary, and by the whole-valid-JSON decoding in a
+  valid document; the ASCII-only needle alone still does
+  not catch that mix. Bare `keep leak-ok` columns are
   excluded by name, scoped `leak-ok=` columns are searched
   with only their named sources suppressed. An odd-length `X'..'` kept literal
   refuses undecodable, as `--values` does. Still not decoded:

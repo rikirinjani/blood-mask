@@ -8,7 +8,7 @@ searched against the raw masked originals, so a mixed-escape
 or hex kept note spelling a masked original refuses with the
 sentinel output untouched, in streaming and --chunk modes.
 Clean controls pass (innocuous hex/mixed, Rosemont boundary,
-leak-ok, literal backslash-n vs a newline original, a needle
+leak-ok, a needle
 spanning two kept values), odd-length X'..' kept refuses
 undecodable, receipt counts decoded kept values, and scale
 cases (120k distinct long + hex notes, 60k distinct short
@@ -202,15 +202,20 @@ def main():
           r.returncode == 0 and b"leak_ok=1" in r.stderr
           and b"decoded_kept_values=0" in r.stderr,
           r.stderr.decode(errors="replace"))
-    # literal backslash-n in decoded text is not a newline
-    # original: raw needles only, no escaped-form false match
+    # v16: literal backslash-n in non-document kept text is
+    # whole-text JSON-unescaped and searched, so it now
+    # false-refuses a newline original (safe side, was a
+    # pass in v10; a literal escaped backslash-n inside a
+    # valid JSON document still passes, gate16)
     r, dst = mask("hex-literal-backslash-n",
                   BASE_BIN + "INSERT INTO `t` VALUES "
                   "(1,'line one\\nline two',"
                   + hexlit("line one\\nline two") + ");\n",
-                  POL, NS)
-    check("decoded literal backslash-n passes vs newline "
-          "original", r.returncode == 0,
+                  POL, NS, sentinel=True)
+    check("decoded literal backslash-n false-refuses vs "
+          "newline original (v16 whole-text unescape)",
+          r.returncode == 2
+          and dst.read_bytes() == b"SENTINEL",
           r.stderr.decode(errors="replace"))
     # a needle spanning the separator between two kept values
     # is inside neither: pass; inside one value: refuse

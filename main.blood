@@ -1,6 +1,24 @@
 namespace mask
 
-// blood-mask v15 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v16 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v16 (external review): a short original after a JSON escape
+// in kept text that is not a whole valid JSON document --
+// log prefix, JSON-lines, truncated JSON, payload={...}, a
+// BOM prefix, form data -- no longer leaks: when the
+// SQL-decoded kept value contains a backslash and was not
+// decoded as a valid JSON document, the whole text is
+// JSON-unescaped without a validity check (up to 3 passes,
+// each searched, kind=value), and a decoded JSON string
+// entry that itself carries JSON text (JSON-in-JSON) gets
+// the same whole-text passes. A valid JSON document keeps
+// the level-aware single-string decoding, so a literal
+// escaped backslash-n inside valid JSON still passes, while
+// C:\nanna as plain kept text false-refuses a masked Anna
+// (safe side). The JSON validity parser is iterative now:
+// valid nesting deeper than 100 is distinguished from
+// malformed JSON, decoded/searched the same way, and
+// receipted as json_depth_over_limit; malformed JSON is
+// not counted there. HMAC prefix stays blood-mask/v6.
 // v15 (external review): a non-ASCII original also stages its
 // ASCII-only JSON form (ensure-ascii \\uXXXX, surrogate pairs
 // above U+FFFF, plus the \\/ form when it contains a slash) in
@@ -1679,6 +1697,9 @@ struct Ctx {
     // v10: decoded transformed kept values (in-memory pipeline;
     // streaming spills them instead), leak-ok columns excluded
     kept_decoded: Vec<Vec<u8>>, kept_decoded_tags: Vec<u64>,
+    // v16: kept values that were valid JSON nested deeper
+    // than 100 (iteratively decoded, receipted, not malformed)
+    json_depth_over: u64,
     key: str,
     // --snapshot (Delta v4 stream): schema/drop lines queued by
     // CREATE/DROP TABLE analysis, flushed by the streaming
@@ -5976,7 +5997,9 @@ fn hmac_pseudo_pads(inner_pad: Vec<u8>, outer_pad: Vec<u8>,
 // Minimal strict JSON validator (whole-column JSON masking: the
 // original must be valid JSON and the fake is a JSON string, so
 // the masked dump still loads under MariaDB's json_valid check).
-// Depth-capped; duplicate keys are accepted (server keeps last).
+// Iterative, any depth (json_status distinguishes valid
+// nesting deeper than 100 from malformed); duplicate keys
+// are accepted (server keeps last).
 fn json_ws(b: [u8], i0: u64) -> u64 {
     let i = i0
     while i < b.len()
@@ -6015,42 +6038,11 @@ fn json_string(b: [u8], i0: u64) -> (bool, u64) {
     (false, i)
 }
 
-fn json_value(b: [u8], i0: u64, depth: u64) -> (bool, u64) {
-    if depth > 100 { return (false, i0) }
-    let i = json_ws(b, i0)
-    if i >= b.len() { return (false, i) }
+// One JSON scalar (true/false/null/number) at i0, the exact
+// grammar the old recursive validator accepted.
+fn json_scalar(b: [u8], i0: u64) -> (bool, u64) {
+    let i = i0
     let c = b[i]
-    if c == 34 { return json_string(b, i) }
-    if c == 123 { // {
-        i = json_ws(b, i + 1)
-        if i < b.len() && b[i] == 125 { return (true, i + 1) }
-        while true {
-            i = json_ws(b, i)
-            if i >= b.len() || b[i] != 34 { return (false, i) }
-            let (ok1, i1) = json_string(b, i)
-            if !ok1 { return (false, i) }
-            i = json_ws(b, i1)
-            if i >= b.len() || b[i] != 58 { return (false, i) }
-            let (ok2, i2) = json_value(b, i + 1, depth + 1)
-            if !ok2 { return (false, i) }
-            i = json_ws(b, i2)
-            if i < b.len() && b[i] == 44 { i += 1; continue }
-            if i < b.len() && b[i] == 125 { return (true, i + 1) }
-            return (false, i)
-        }
-    }
-    if c == 91 { // [
-        i = json_ws(b, i + 1)
-        if i < b.len() && b[i] == 93 { return (true, i + 1) }
-        while true {
-            let (ok1, i1) = json_value(b, i, depth + 1)
-            if !ok1 { return (false, i) }
-            i = json_ws(b, i1)
-            if i < b.len() && b[i] == 44 { i += 1; continue }
-            if i < b.len() && b[i] == 93 { return (true, i + 1) }
-            return (false, i)
-        }
-    }
     if c == 116 { // true
         if i + 4 <= b.len() && b[i + 1] == 114 && b[i + 2] == 117
             && b[i + 3] == 101 {
@@ -6095,10 +6087,114 @@ fn json_value(b: [u8], i0: u64, depth: u64) -> (bool, u64) {
     (true, j)
 }
 
-fn json_valid(b: [u8]) -> bool {
-    let (ok, i) = json_value(b, 0, 0)
-    ok && json_ws(b, i) == b.len()
+// Iterative JSON validity (v16): the old recursive validator
+// capped depth at 100 and reported a valid-but-deeper
+// document exactly like malformed JSON, so its strings were
+// never decoded. This explicit-stack version accepts the
+// same grammar at any depth the token cap allows and
+// reports which case it was: 0 = malformed, 1 = valid with
+// every value at nesting depth <= 100 (the old boundary: a
+// scalar inside 100 arrays is depth 100), 2 = valid but
+// some value sits deeper than 100. Depth of a value is its
+// number of enclosing containers. Callers decode status 1
+// and 2 alike (json_decoded_strings is a flat scan) and
+// receipt status 2 as json_depth_over_limit, so a deep
+// document is never silently treated as malformed.
+fn json_status(b: [u8]) -> u64 {
+    // stack frames 1 = array, 2 = object; sp is the live
+    // length, slots past it are reused (no Vec pop needed)
+    let stack: Vec<u64> = []
+    let sp: u64 = 0
+    let maxd: u64 = 0
+    let i: u64 = 0
+    // state: 0 = expect a value, 1 = expect an object key,
+    // 2 = a value just completed, continue its parent
+    let state: u64 = 0
+    while true {
+        if state == 0 {
+            i = json_ws(b, i)
+            if i >= b.len() { return 0 }
+            if sp > maxd { maxd = sp }
+            let c = b[i]
+            if c == 34 {
+                let (ok, i2) = json_string(b, i)
+                if !ok { return 0 }
+                i = i2
+                state = 2
+            } else if c == 123 { // {
+                i = json_ws(b, i + 1)
+                if i < b.len() && b[i] == 125 {
+                    i += 1
+                    state = 2
+                } else {
+                    if sp == stack.len() { stack.push(2) }
+                    else { stack[sp] = 2 }
+                    sp += 1
+                    state = 1
+                }
+            } else if c == 91 { // [
+                i = json_ws(b, i + 1)
+                if i < b.len() && b[i] == 93 {
+                    i += 1
+                    state = 2
+                } else {
+                    if sp == stack.len() { stack.push(1) }
+                    else { stack[sp] = 1 }
+                    sp += 1
+                    state = 0
+                }
+            } else {
+                let (ok, i2) = json_scalar(b, i)
+                if !ok { return 0 }
+                i = i2
+                state = 2
+            }
+        } else if state == 1 {
+            i = json_ws(b, i)
+            if i >= b.len() || b[i] != 34 { return 0 }
+            let (ok, i2) = json_string(b, i)
+            if !ok { return 0 }
+            i = json_ws(b, i2)
+            if i >= b.len() || b[i] != 58 { return 0 }
+            i += 1
+            state = 0
+        } else {
+            if sp == 0 {
+                if json_ws(b, i) != b.len() { return 0 }
+                return if maxd > 100 { 2 } else { 1 }
+            }
+            let top = stack[sp - 1]
+            i = json_ws(b, i)
+            if i >= b.len() { return 0 }
+            if top == 1 {
+                if b[i] == 44 {
+                    i += 1
+                    state = 0
+                } else if b[i] == 93 {
+                    i += 1
+                    sp -= 1
+                    state = 2
+                } else {
+                    return 0
+                }
+            } else {
+                if b[i] == 44 {
+                    i += 1
+                    state = 1
+                } else if b[i] == 125 {
+                    i += 1
+                    sp -= 1
+                    state = 2
+                } else {
+                    return 0
+                }
+            }
+        }
+    }
+    0
 }
+
+fn json_valid(b: [u8]) -> bool { json_status(b) != 0 }
 
 fn push_utf8(mut out: Vec<u8>, cp: u64) {
     if cp < 128 {
@@ -6213,36 +6309,170 @@ fn json_decoded_strings(b: [u8]) -> (Vec<Vec<u8>>, Vec<u64>) {
     (out, kinds)
 }
 
-// Decoded JSON strings to search for one kept value (v14).
+// Decoded JSON strings to search for one kept value
+// (v14/v16), with the document status: 0 = not decoded as
+// a JSON document here, 1 = valid document decoded, 2 =
+// valid document nested deeper than 100, decoded the same
+// way and receipted by the caller as json_depth_over_limit
+// (malformed JSON returns 0 and is never counted there).
 // A known JSON column (MySQL json, MariaDB longtext +
 // CHECK json_valid, both typ == "json" here) decodes any
 // valid JSON document, scalar included. A kept text column
 // decodes only when the whole value is a valid JSON object
 // or array (first non-whitespace byte { or [): JSON text
 // stored in TEXT on either server reaches the dump that
-// way, \\u escapes included. Anything else -- malformed
-// JSON, a JSON scalar in text, bare \\u escapes in text --
-// returns nothing here and keeps the raw/canonical search
-// result; that bound is stated in the README and in the
-// kept_text receipt warning. Member names and string values
-// are both returned (json_decoded_strings scans every
-// string), each as its own entry with its kind (1 member
-// name, 0 value), so the decoded search cannot match across
-// a JSON value boundary and a scoped leak-ok allowance
-// judges each source independently.
-fn kept_json_strings(typ: str, b: [u8])
-        -> (Vec<Vec<u8>>, Vec<u64>) {
+// way, \u escapes included. Anything else -- malformed
+// JSON, a JSON scalar in text, bare \u escapes in text, a
+// log prefix / JSON-lines / truncated / payload= / BOM /
+// form-data shape -- returns no entries here; the caller
+// whole-text-unescapes it instead (v16, below), so those
+// shapes no longer keep only the raw/canonical result.
+// Member names and string values are both returned
+// (json_decoded_strings scans every string), each as its
+// own entry with its kind (1 member name, 0 value), so the
+// decoded search cannot match across a JSON value boundary
+// and a scoped leak-ok allowance judges each source
+// independently.
+fn kept_json_entries(typ: str, b: [u8])
+        -> (Vec<Vec<u8>>, Vec<u64>, u64) {
     if typ == "json" {
-        if json_valid(b) { return json_decoded_strings(b) }
-        return ([], [])
+        let st = json_status(b)
+        if st == 0 { return ([], [], 0) }
+        let (strs, kinds) = json_decoded_strings(b)
+        return (strs, kinds, st)
     }
-    if !is_text_type(typ) { return ([], []) }
+    if !is_text_type(typ) { return ([], [], 0) }
     let i = json_ws(b, 0)
     if i >= b.len() || (b[i] != 123 && b[i] != 91) {
-        return ([], [])
+        return ([], [], 0)
     }
-    if !json_valid(b) { return ([], []) }
-    json_decoded_strings(b)
+    let st = json_status(b)
+    if st == 0 { return ([], [], 0) }
+    let (strs, kinds) = json_decoded_strings(b)
+    (strs, kinds, st)
+}
+
+fn has_backslash(b: [u8]) -> bool {
+    for i in 0..b.len() {
+        if b[i] == 92 { return true }
+    }
+    false
+}
+
+// One whole-text JSON unescape pass (v16), no validity
+// check: every backslash escape in the text is decoded the
+// JSON way (the json_decoded_strings escape body applied
+// to the whole value, quotes and structure included), an
+// unknown escape decodes to the escaped byte, a \u without
+// four hex digits decodes to 'u', lone surrogates to
+// U+FFFD, a trailing lone backslash stays. This is a
+// conservative approximation for kept text that is not a
+// whole valid JSON document -- log prefix, JSON-lines,
+// truncated JSON, payload={...}, BOM prefix, form data --
+// where a short original after a \n/\r/\t escape stood at
+// no word boundary in the raw text ('n' before Anna) and
+// leaked. It can false-refuse: C:\nanna as plain kept text
+// unescapes to a newline before anna and refuses a masked
+// Anna (safe side, stated in the README). Percent/HTML
+// encodings are still not decoded.
+fn json_unescape_whole(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == 92 && i + 1 < b.len() {
+            let e = b[i + 1]
+            let is_u = e == 117 && i + 5 < b.len()
+                && is_hex(b[i + 2]) && is_hex(b[i + 3])
+                && is_hex(b[i + 4]) && is_hex(b[i + 5])
+            if is_u {
+                let cp = hex_val(b[i + 2]) * 4096
+                    + hex_val(b[i + 3]) * 256
+                    + hex_val(b[i + 4]) * 16
+                    + hex_val(b[i + 5])
+                i += 6
+                if cp >= 55296 && cp <= 56319
+                    && i + 5 < b.len() && b[i] == 92
+                    && b[i + 1] == 117
+                    && is_hex(b[i + 2]) && is_hex(b[i + 3])
+                    && is_hex(b[i + 4]) && is_hex(b[i + 5]) {
+                    let lo = hex_val(b[i + 2]) * 4096
+                        + hex_val(b[i + 3]) * 256
+                        + hex_val(b[i + 4]) * 16
+                        + hex_val(b[i + 5])
+                    if lo >= 56320 && lo <= 57343 {
+                        push_utf8(mut out, 65536
+                            + (cp - 55296) * 1024
+                            + lo - 56320)
+                        i += 6
+                    } else {
+                        push_utf8(mut out, 65533)
+                    }
+                } else if cp >= 55296 && cp <= 57343 {
+                    push_utf8(mut out, 65533)
+                } else {
+                    push_utf8(mut out, cp)
+                }
+            } else {
+                if e == 34 { out.push(34) }
+                else if e == 92 { out.push(92) }
+                else if e == 47 { out.push(47) }
+                else if e == 98 { out.push(8) }
+                else if e == 102 { out.push(12) }
+                else if e == 110 { out.push(10) }
+                else if e == 114 { out.push(13) }
+                else if e == 116 { out.push(9) }
+                else { out.push(e) }
+                i += 2
+            }
+        } else {
+            out.push(b[i])
+            i += 1
+        }
+    }
+    out
+}
+
+// Up to 3 whole-text unescape passes of one kept text,
+// each pass searched as its own kind=value entry: nested
+// escape levels (JSON-in-JSON) need the second pass, a
+// third covers one more level. Stops when a pass has no
+// backslash left or changes nothing (a lone trailing
+// backslash), so plain text costs no extra entry.
+fn whole_unescape_passes(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let cur: Vec<u8> = []
+    for i in 0..b.len() { cur.push(b[i]) }
+    for _pass in 0..3 {
+        if !has_backslash(cur) { break }
+        let nxt = json_unescape_whole(cur)
+        if bytes_eq(nxt, cur) { break }
+        out.push(nxt.clone())
+        cur = nxt
+    }
+    out
+}
+
+// Whole-text passes for one decoded JSON string entry that
+// itself carries JSON text (JSON-in-JSON, v16): the entry
+// contains a backslash and a {, [ or " -- an inner
+// document, a truncated/log-prefixed inner shape, or an
+// inner JSON string. A plain entry with a literal
+// backslash escape and no JSON structure (the \nAnna a
+// valid document's "\\nAnna" decodes to, a Windows path)
+// gets no passes: escape levels inside a valid document
+// stay distinguished, exactly as the single-string
+// decoding left them.
+fn nested_unescape_passes(entry: [u8]) -> Vec<Vec<u8>> {
+    if !has_backslash(entry) { return [] }
+    let jsonish = false
+    for i in 0..entry.len() {
+        if entry[i] == 123 || entry[i] == 91
+            || entry[i] == 34 {
+            jsonish = true
+        }
+    }
+    if !jsonish { return [] }
+    whole_unescape_passes(entry)
 }
 
 // First non-JSON-whitespace byte inside a plain (escape-free)
@@ -6694,17 +6924,24 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             }
             let scoped_tag = if ctx.pols[pi].leak_ok_srcs
                     .len() > 0 { pi + 1 } else { 0 }
+            let doc_status: u64 = 0
             if vk == 0 && is_text_type(ctx.cols[cidx].typ) {
-                // v13/v14/v15: decode the JSON layer of a kept
-                // JSON column, and of a kept text value that
-                // is a whole valid JSON object/array; member
-                // names and escaped string values are searched
-                // as their decoded values, one entry each
-                // (see kept_json_strings), before the whole
-                // SQL-decoded value below so a member-name hit
-                // is attributed as one. A plain literal that
-                // cannot start JSON text is not decoded just
-                // to check.
+                // v13/v14/v15/v16: decode the JSON layer of a
+                // kept JSON column, and of a kept text value
+                // that is a whole valid JSON object/array
+                // (any nesting depth, iteratively; deeper
+                // than 100 is receipted, not malformed);
+                // member names and escaped string values are
+                // searched as their decoded values, one entry
+                // each (see kept_json_entries), before the
+                // whole SQL-decoded value below so a
+                // member-name hit is attributed as one. A
+                // plain literal that cannot start JSON text
+                // is not decoded just to check. A decoded
+                // entry that itself carries JSON text
+                // (JSON-in-JSON) also gets whole-text
+                // unescape passes, kind 0, after every
+                // single-string entry.
                 let fb = plain_literal_first_byte(
                     data[starts[vt]..ends[vt]])
                 if kstatus == 1
@@ -6717,22 +6954,54 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                     data, starts[vt], ends[vt])
                             decj
                         }
-                    let (strs, skinds) = kept_json_strings(
+                    let (strs, skinds, st) = kept_json_entries(
                         ctx.cols[cidx].typ.clone(), jbytes)
+                    doc_status = st
+                    if st == 2 { ctx.json_depth_over += 1 }
                     for si in 0..strs.len() {
                         ctx.kept_decoded.push(strs[si].clone())
                         ctx.kept_decoded_tags.push(
                             scoped_tag * 2 + skinds[si])
                     }
+                    for si in 0..strs.len() {
+                        let passes = nested_unescape_passes(
+                            strs[si])
+                        for qi in 0..passes.len() {
+                            ctx.kept_decoded.push(
+                                passes[qi].clone())
+                            ctx.kept_decoded_tags.push(
+                                scoped_tag * 2)
+                        }
+                    }
                 }
             }
             if kstatus == 1 {
-                // whole SQL-decoded kept value last (kind 0):
+                // whole SQL-decoded kept value (kind 0):
                 // nested JSON / JSON-lines / truncated /
                 // log-prefix shapes are caught here by the
                 // ASCII-only JSON needle (v15)
                 ctx.kept_decoded.push(kdec.clone())
                 ctx.kept_decoded_tags.push(scoped_tag * 2)
+                if doc_status == 0 {
+                    // v16: not decoded as a valid JSON
+                    // document, so whole-text JSON-unescape
+                    // passes (up to 3, kind 0) are searched
+                    // too -- a short original after a
+                    // \n/\r/\t escape in a log prefix,
+                    // JSON-lines, truncated JSON, payload=,
+                    // BOM or form-data shape stands at a
+                    // boundary once unescaped. A valid
+                    // document keeps its level-aware decoding
+                    // above instead, so a literal escaped
+                    // backslash-n inside it still passes.
+                    let passes = whole_unescape_passes(kdec)
+                    for qi in 0..passes.len() {
+                        ctx.kept_decoded.push(
+                            passes[qi].clone())
+                        ctx.kept_decoded_tags.push(
+                            scoped_tag * 2)
+                    }
+                }
             }
         }
         if ctx.pols[pi].leak_ok
@@ -8206,7 +8475,7 @@ fn policy_summary(ctx: Ctx) -> str {
         summary.push(" not production-safe)\n")
         summary.push("leak_search short4-7=word-boundary")
         summary.push(" long8+=substring spans=replacement+leak-ok")
-        summary.push(" decoded-kept=transformed-values+member-names raw+ascii-json-needles")
+        summary.push(" decoded-kept=transformed-values+member-names+whole-text-unescape raw+ascii-json-needles")
         summary.push(" bloom<=16MiB/filter")
         summary.push(" sources=mask+marker+null+fixed")
         summary.push(" too_short_not_searched=counted per column\n")
@@ -8319,17 +8588,32 @@ fn policy_summary(ctx: Ctx) -> str {
             summary.push(" (part of a masked/nulled/fixed")
             summary.push(" value in this kept column is not")
             summary.push(" caught; mask/null free text if")
-            summary.push(" parts matter; JSON text is")
-            summary.push(" decoded only when the whole kept")
-            summary.push(" value is a valid JSON object/array")
-            summary.push(" or the column is a known JSON")
-            summary.push(" column, otherwise raw/canonical")
-            summary.push(" search only, except a non-ASCII")
-            summary.push(" original's ASCII-only JSON-escaped")
-            summary.push(" form, which is searched in the")
-            summary.push(" SQL-decoded kept value however the")
-            summary.push(" surrounding JSON text is shaped)\n")
+            summary.push(" parts matter; a whole valid JSON")
+            summary.push(" object/array in kept text, or any")
+            summary.push(" valid JSON in a known JSON column,")
+            summary.push(" is decoded string by string at any")
+            summary.push(" nesting depth, and kept text that is")
+            summary.push(" not such a document -- log prefix,")
+            summary.push(" JSON-lines, truncated, payload=, BOM,")
+            summary.push(" form data, malformed or bare escapes")
+            summary.push(" -- is whole-text JSON-unescaped")
+            summary.push(" (up to 3 passes) and searched, as is")
+            summary.push(" a decoded string carrying JSON text;")
+            summary.push(" that can false-refuse a literal")
+            summary.push(" backslash escape in plain text, and")
+            summary.push(" percent/HTML encodings are still not")
+            summary.push(" decoded)\n")
         }
+    }
+    if ctx.json_depth_over > 0 {
+        summary.push("warning json_depth_over_limit=")
+        std.text.push_u64(mut summary, ctx.json_depth_over)
+        summary.push(" (kept values that are valid JSON")
+        summary.push(" nested deeper than 100; decoded")
+        summary.push(" iteratively and searched like any")
+        summary.push(" valid JSON, member_name attribution")
+        summary.push(" included -- not malformed JSON, which")
+        summary.push(" is not counted here)\n")
     }
     for di in 0..ctx.dom_names.len() {
         summary.push("distinct domain=")
@@ -8384,7 +8668,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
         needles: [], needle_pis: [], kept_decoded: [],
-        kept_decoded_tags: [],
+        kept_decoded_tags: [], json_depth_over: 0,
         key: key.clone(),
         snapshot: false, snap_lines: [], fk_grp: [], skip_keys: [],
         db_map_old: db_map_old, db_map_new: db_map_new
@@ -10103,6 +10387,13 @@ fn process_spill_partition(path: str, depth: u64, mut pipe: Pipe,
         let (_ok, sub_size) = file_size(paths[i].clone())
         if sub_size > max_sub { max_sub = sub_size }
     }
+    // v16: observe the true peak while the parent file and
+    // its sub-partitions coexist; the 8192-record tick can
+    // miss it on big-record files, undercounting
+    // peak_observed (and the budget check) in the receipt
+    if !disk_observe_files(mut pipe, pipe.temp_path.clone()) {
+        return false
+    }
     if max_sub >= size {
         // no progress (e.g. one huge record): process as a leaf
         for i in 0..paths.len() { remove_quiet(paths[i].clone()) }
@@ -10184,6 +10475,13 @@ fn partition_spill_file(src: str, q: u64, kind: u64, mut pipe: Pipe)
             pipe_fail(mut pipe, 0, "cannot write spill file (closed)")
             return (false, paths)
         }
+    }
+    // v16: same peak observation as process_spill_partition:
+    // source and partition files coexist here, whatever the
+    // record count, so peak_observed does not undercount
+    // big files whose records never reach a tick checkpoint
+    if !disk_observe_files(mut pipe, pipe.temp_path.clone()) {
+        return (false, paths)
     }
     (true, paths)
 }
@@ -11636,6 +11934,29 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
     })
 }
 
+// Spill one decoded kept entry (v16 extraction): span
+// record + bytes + 0 separator, tag scoped_tag*2+kind.
+// Entries spill one at a time so whole-text unescape
+// passes of a large kept literal are not all held at once.
+fn spill_kept_entry(mut pipe: Pipe, entry: [u8], tag: u64,
+                    vpos: u64) -> bool needs { std.sys.Fs } {
+    let rec: Vec<u8> = []
+    push_u64le(mut rec, pipe.kept_bytes + pipe.kept_values)
+    push_u64le(mut rec, entry.len())
+    push_u64le(mut rec, tag)
+    spill_write(mut pipe.kept_span_w, rec)
+    spill_write(mut pipe.kept_w, entry)
+    let sep: [u8; 1] = [0]
+    spill_write(mut pipe.kept_w, sep[0..1])
+    if pipe.kept_w.failed || pipe.kept_span_w.failed {
+        return pipe_fail(mut pipe, vpos,
+            "cannot write spill file (closed)")
+    }
+    pipe.kept_values += 1
+    pipe.kept_bytes += entry.len()
+    true
+}
+
 // One INSERT value in the streaming pipeline. vkind: 0 string,
 // 1 number (sign included in vbytes), 2 NULL, 3 TRUE, 4 FALSE,
 // 5 DEFAULT. When collect_repl is set (buffered INSERT ... SET),
@@ -11779,16 +12100,23 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                 return pipe_fail(mut pipe, vpos,
                     "undecodable kept value (closed)")
             }
-            let kept_vals: Vec<Vec<u8>> = []
-            let kept_kinds: Vec<u64> = []
+            let scoped_tag = if plan.leak_scoped { pi + 1 }
+                             else { 0 }
+            let doc_status: u64 = 0
             if vkind == 0 && is_text_type(plan.typ) {
-                // v13/v14/v15: decode the JSON layer of a kept
-                // JSON column, and of a kept text value that
-                // is a whole valid JSON object/array (member
-                // names and escaped string values, one entry
-                // each, before the whole SQL-decoded value so
-                // a member-name hit is attributed as one; see
-                // kept_json_strings)
+                // v13/v14/v15/v16: decode the JSON layer of a
+                // kept JSON column, and of a kept text value
+                // that is a whole valid JSON object/array
+                // (any nesting depth, iteratively; deeper
+                // than 100 is receipted, not malformed;
+                // member names and escaped string values,
+                // one entry each, before the whole
+                // SQL-decoded value so a member-name hit is
+                // attributed as one; see kept_json_entries).
+                // A decoded entry that itself carries JSON
+                // text (JSON-in-JSON) also gets whole-text
+                // unescape passes, kind 0, after every
+                // single-string entry.
                 let fb = plain_literal_first_byte(vbytes)
                 if kstatus == 1 || plan.typ == "json"
                     || fb == 123 || fb == 91 {
@@ -11799,41 +12127,60 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                                     vbytes, 0, vbytes.len())
                             decj
                         }
-                    let (strs, skinds) = kept_json_strings(
+                    let (strs, skinds, st) = kept_json_entries(
                         plan.typ.clone(), jbytes)
+                    doc_status = st
+                    if st == 2 { ctx.json_depth_over += 1 }
                     for si in 0..strs.len() {
-                        kept_vals.push(strs[si].clone())
-                        kept_kinds.push(skinds[si])
+                        if !spill_kept_entry(mut pipe, strs[si],
+                                scoped_tag * 2 + skinds[si],
+                                vpos) {
+                            return false
+                        }
+                    }
+                    for si in 0..strs.len() {
+                        let passes = nested_unescape_passes(
+                            strs[si])
+                        for qi in 0..passes.len() {
+                            if !spill_kept_entry(mut pipe,
+                                    passes[qi],
+                                    scoped_tag * 2, vpos) {
+                                return false
+                            }
+                        }
                     }
                 }
             }
             if kstatus == 1 {
-                // whole SQL-decoded kept value last (kind 0):
+                // whole SQL-decoded kept value (kind 0):
                 // nested JSON / JSON-lines / truncated /
                 // log-prefix shapes are caught here by the
                 // ASCII-only JSON needle (v15)
-                kept_vals.push(kdec.clone())
-                kept_kinds.push(0)
-            }
-            for kvi in 0..kept_vals.len() {
-                let rec: Vec<u8> = []
-                push_u64le(mut rec, pipe.kept_bytes
-                           + pipe.kept_values)
-                push_u64le(mut rec, kept_vals[kvi].len())
-                push_u64le(mut rec,
-                           (if plan.leak_scoped { pi + 1 }
-                            else { 0 }) * 2 + kept_kinds[kvi])
-                spill_write(mut pipe.kept_span_w, rec)
-                spill_write(mut pipe.kept_w, kept_vals[kvi])
-                let sep: [u8; 1] = [0]
-                spill_write(mut pipe.kept_w, sep[0..1])
-                if pipe.kept_w.failed
-                    || pipe.kept_span_w.failed {
-                    return pipe_fail(mut pipe, vpos,
-                        "cannot write spill file (closed)")
+                if !spill_kept_entry(mut pipe, kdec,
+                        scoped_tag * 2, vpos) {
+                    return false
                 }
-                pipe.kept_values += 1
-                pipe.kept_bytes += kept_vals[kvi].len()
+                if doc_status == 0 {
+                    // v16: not decoded as a valid JSON
+                    // document, so whole-text JSON-unescape
+                    // passes (up to 3, kind 0) are searched
+                    // too -- a short original after a
+                    // \n/\r/\t escape in a log prefix,
+                    // JSON-lines, truncated JSON, payload=,
+                    // BOM or form-data shape stands at a
+                    // boundary once unescaped. A valid
+                    // document keeps its level-aware decoding
+                    // above instead, so a literal escaped
+                    // backslash-n inside it still passes.
+                    let passes = whole_unescape_passes(kdec)
+                    for qi in 0..passes.len() {
+                        if !spill_kept_entry(mut pipe,
+                                passes[qi], scoped_tag * 2,
+                                vpos) {
+                            return false
+                        }
+                    }
+                }
             }
         }
         if plan.action == 0 && vkind != 2
@@ -13426,7 +13773,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         seen_norm: std.Map.new<str, str>(),
         seen_pseudo: std.Map.new<str, str>(),
         needles: [], needle_pis: [], kept_decoded: [],
-        kept_decoded_tags: [],
+        kept_decoded_tags: [], json_depth_over: 0,
         key: key.clone(),
         snapshot: snapshot, snap_lines: [], fk_grp: [],
         skip_keys: [],
@@ -13652,7 +13999,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                 std.text.push_u64(mut kmsg, pipe.kept_values)
                 kmsg.push(" decoded_kept_bytes=")
                 std.text.push_u64(mut kmsg, pipe.kept_bytes)
-                kmsg.push(" (transformed kept literals and JSON member-name/escaped-string entries decoded and searched against raw originals plus ASCII-only JSON forms of non-ASCII originals; plain kept literals are covered by the raw-output search)")
+                kmsg.push(" (transformed kept literals, JSON member-name/escaped-string entries and whole-text JSON-unescape passes of non-document kept text decoded and searched against raw originals plus ASCII-only JSON forms of non-ASCII originals; plain kept literals are covered by the raw-output search)")
                 std.sys.Stdio.eprintln(kmsg)
             }
             if mode == 4 {
@@ -13719,7 +14066,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("policy: keep [leak-ok | leak-ok=`db`.`table`.`column` ...] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
-    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals and the ASCII-only JSON-escaped form of a non-ASCII original, so a JSON-escaped copy in nested JSON, JSON-lines, truncated JSON or a log prefix refuses; refusals say hit=member_name for a decoded JSON member name, hit=value otherwise, never the text), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, JSON text in a kept text column is decoded only as a whole valid JSON object/array (member names and string values; malformed JSON and bare \\u escapes in text stay raw/canonical only apart from that ASCII-only JSON form), non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
+    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals and the ASCII-only JSON-escaped form of a non-ASCII original; a whole valid JSON object/array in kept text, or any valid JSON in a known JSON column, is decoded string by string at any nesting depth -- valid nesting deeper than 100 is receipted json_depth_over_limit, not treated as malformed -- and kept text that is not such a document (log prefix, JSON-lines, truncated JSON, payload=, BOM prefix, form data, malformed or bare escapes) is whole-text JSON-unescaped up to 3 passes and searched, as is a decoded string carrying JSON text (JSON-in-JSON), so a short original after a \\n/\\r/\\t escape refuses in all those shapes, while a literal escaped backslash-n inside a valid JSON document still passes and a literal backslash escape in plain text can false-refuse; refusals say hit=member_name for a decoded JSON member name, hit=value otherwise, never the text), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
     std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); bare leak-ok switches the search off for that whole kept column, leak-ok=`db`.`table`.`column` scopes it to that one source column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")

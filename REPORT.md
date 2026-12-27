@@ -1737,3 +1737,158 @@ HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
   budget, exact verification unchanged.
 - Disk estimate remains a heuristic; shapes past it
   refuse closed naming --disk-budget.
+
+## Round 16 — whole-text unescape, iterative JSON depth (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. External review
+(Duet seq929 short-name-after-escape leak, Dots seq939
+JSON depth limit, Duet seq929.3 disk peak). Experimental,
+unaudited `std.crypto`, no absence claim: the leak search
+remains whole-value and bounded as stated in the README.
+HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
+
+### What was fixed
+
+- Short name after a JSON escape in non-document kept
+  text (seq929, not in v15): masked `Anna` leaked (rc 0,
+  name in output, plain and `--chunk`) in
+  `app.ERROR: mail failed {"body": "Hello,\nAnna"}`
+  (literal backslash-n in the SQL-decoded text; the `n`
+  before `Anna` is a word byte, so the short-needle
+  boundary failed and no whole-document decode reached
+  it), and likewise JSON-lines, truncated JSON,
+  `payload={...}`, a BOM prefix, form data and
+  JSON-in-JSON for ASCII/short names. Reproduced first on
+  v15 for every shape. Fix: when the SQL-decoded kept
+  value contains a backslash and was not decoded as a
+  valid JSON document, the whole text is JSON-unescaped
+  without a validity check (unknown escape decodes to the
+  escaped byte, `\uXXXX`/surrogate pairs as in the
+  single-string decoder), up to 3 passes, each pass
+  searched as a `hit=value` entry with the same scoped
+  tag, in both pipelines (`handle_value_s` streaming,
+  spilling one entry at a time, and `handle_value`
+  `--chunk`); a decoded JSON string entry that itself
+  carries JSON text (`{`, `[` or `"` present) gets the
+  same passes after every single-string entry, so
+  JSON-in-JSON (incl. triple-nested) refuses while
+  member-name attribution of the outer document is
+  unchanged. The single-string decoding stays beside it
+  and a valid JSON document keeps its level-aware result:
+  `{"t":"\\nAnna"}` (literal escaped backslash-n) still
+  passes, `\u0042Anna`/`BAnna`, cross-value-boundary and
+  longer-word (`Annabelle`) controls still pass. The
+  approximation false-refuses on the safe side, stated in
+  README/help/receipt: `C:\nanna` as plain kept text
+  refuses a masked `Anna`, a literal backslash-n in
+  non-document kept text false-refuses a newline original
+  (gate10 expectation flipped from its v10 pass), and
+  malformed JSON / a JSON scalar / bare `\u` escapes in
+  text now refuse via the passes (gate14 expectations
+  flipped from their v14 raw-only passes). Percent/HTML
+  encodings are still not decoded (`body=Hello%2C%0AAnna`
+  passes, gate16 bound check). Gate16: `Anna` after
+  `\n`/`\r`/`\t` and accented `José` after `\n`, each in
+  log prefix, JSON-lines, truncated, JSON-in-JSON and
+  form data, refuse plain + `--chunk` with the sentinel
+  output untouched and the name absent from stderr; the
+  same shapes with `Beth`/`María` pass in both modes.
+  Payload/BOM/hex/MariaDB/MySQL-JSON/INSERT-SET forms,
+  scoped `leak-ok=` independence (allow one source still
+  refuses on the other, allow both passes, member-vs-value
+  included) and `hit=member_name|value` reporting are
+  covered, plus 30k-distinct spill shapes and 20k clean
+  kept-backslash rows passing the default disk budget.
+- JSON nesting depth (seq939): the recursive validity
+  parser capped depth at 100 (`depth > 100` returned
+  malformed), so a valid document nested deeper was
+  treated exactly like malformed JSON and its strings
+  were never decoded -- reproduced: `Anna` after `\n`
+  inside 101/500 arrays and an escaped `Price` member
+  name at object depth 101/500 leaked on v15, while
+  99/100 refused. Fix: iterative explicit-stack validity
+  (`json_status`: 0 malformed, 1 valid with every value
+  at depth <= 100, 2 valid but deeper; depth = enclosing
+  containers, so a scalar inside 100 arrays is depth
+  100, the old boundary). Valid-but-over-limit documents
+  are decoded and searched exactly like shallow ones
+  (flat string scan, member names included, so a deep
+  member still reports `hit=member_name`), whole-text
+  passes still apply to non-document shapes, and the
+  receipt counts kept over-limit values as
+  `warning json_depth_over_limit=N`, distinguishing them
+  from malformed JSON, which is never counted there and
+  still refuses via the whole-text passes. A masked JSON
+  column accepts a valid depth-500 document (fake is a
+  shallow JSON string) and still refuses malformed JSON.
+  Gate16 structural boundary: array depths 99/100/101/500
+  and object-member depths 99/100/101/500 refuse
+  (`hit=value` / `hit=member_name`), plain and `--chunk`
+  at 101/500, other-name controls pass with the depth
+  warning present exactly when over 100, in text, MySQL
+  `json` and MariaDB `longtext`+`json_valid` forms;
+  malformed-at-depth refuses and its clean control passes
+  with no depth warning.
+- Disk peak undercount (seq929.3, small): partition
+  completion now observes live temp+spill files while the
+  source and its partition files coexist
+  (`process_spill_partition`, `partition_spill_file`), so
+  `peak_observed` (and the budget check) no longer misses
+  that peak on big-record files whose record count never
+  reaches an 8192-record tick checkpoint. No estimate
+  formula change; the whole-text passes spill at most
+  ~3 extra copies of a backslash-bearing kept value,
+  inside the existing decoded-kept allowance at tested
+  shapes (20k clean kept-backslash rows pass the default
+  budget, gate16).
+
+### Gate results
+
+- blood check ok; blood test 30/30 (new v16 unit test:
+  whole-text passes incl. `\r`/`\t`/`\u`/unknown escape,
+  nested-entry gate, iterative `json_status` boundary
+  99/100/101/500 array + object member, malformed-at-depth
+  status 0, kept-entry status/member kind at depth);
+  blood lint rc 1 (321 advice/warning lines, same count
+  as v15, pre-existing style).
+- gate 14/14 refused+sentinel, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23 (1M phones
+  5.5 s, isolated RSS 20.1 MiB), gate7 32/32, gate8
+  17/17, gate9 35/35, gate10 25/25, gate11 43/43,
+  gate12 38/38, gate13 33/33 (1.1-1.4M rows pass the
+  default budget; 1.4M peak 1,362,003,634 B, wall 64.5 s),
+  gate14 64/64, gate15 98/98, gate16 **170/170**.
+- Files: `main.blood`, `main_tests.blood`, `gate16.py`
+  (new), `gate10.py`/`gate14.py` (flipped bound
+  expectations above), `README.md`, `REPORT.md`, rebuilt
+  `mask` binary, generated `fixtures16/`/`out16/` gate
+  artefacts (plus regenerated gate10/gate14 artefacts).
+  Nothing else touched; no push, no Common Room post.
+
+### Failed / untested / not taken (v16)
+
+- No local MariaDB/MySQL server on this machine, so the
+  JSON-column forms and the depth behaviour are synthetic
+  server-shaped fixtures through the parser, as before;
+  whether a given server accepts/stores JSON nested
+  deeper than 100 is not claimed (the masked fake is a
+  shallow JSON string either way).
+- Whole-text unescape is a conservative approximation:
+  it false-refuses a literal backslash escape in plain
+  kept text (`C:\nanna`, literal `\n` vs a newline
+  original) and cannot distinguish escape levels outside
+  a valid JSON document. Percent/HTML encodings and
+  comment/DDL/header copies remain raw/canonical only.
+  A decoded JSON string carrying form-data text without
+  `{`/`[`/`"` (e.g. a literal `body=Hello,\nAnna` inside
+  a valid document's string) gets no nested passes --
+  that is the level-aware reading of that value.
+- Backslash-heavy kept text at multi-million-row scale
+  (whole-text pass spill vs the disk estimate) is
+  untested beyond the 20k-row gate16 shape and the
+  existing 1.4M-row/8M-row shapes, whose kept notes carry
+  no backslashes; an extreme shape refuses closed naming
+  --disk-budget rather than passing silently.
+- Disk estimate remains a heuristic; shapes past it
+  refuse closed naming --disk-budget.

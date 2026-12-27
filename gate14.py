@@ -8,8 +8,9 @@ numeric/string arrays and valid escape pairs; each decoded
 string is searched separately so a match cannot cross a JSON
 value boundary, and scoped leak-ok allowances judge a decoded
 member name and a value from another source independently.
-Malformed JSON falls back to the raw/canonical search, which
-still refuses a raw copy. A kept TEXT value that is a whole
+Malformed JSON keeps the raw/canonical search (a raw copy
+refuses) and, since v16, is also whole-text JSON-unescaped
+and searched, as are a JSON scalar / bare escapes in text. A kept TEXT value that is a whole
 valid JSON object/array gets the same decoded search as a
 known JSON column: MariaDB longtext + CHECK json_valid is
 the main server form, a MySQL JSON column's \\u form is
@@ -177,12 +178,15 @@ def main():
            doc_sql("text", '{"t":"Anna",}'), doc_pol, True)
     expect("malformed-maria-raw-refuses",
            doc_sql(maria, '{"t":"Anna",}'), doc_pol, True)
+    # v16: malformed escaped member now refuses via the
+    # whole-text unescape pass (was raw-only pass in v14)
     expect("malformed-escaped-raw-only",
            doc_sql("text", '{"\\u0041nna":1,}'), doc_pol,
-           False)
-    expect("invalid-text-not-json-pass",
-           doc_sql("text", "{not json \\u0042Anna"), doc_pol,
-           False)
+           True)
+    r_invalid, _d = expect(
+        "invalid-text-not-json-pass",
+        doc_sql("text", "{not json \\u0042Anna"), doc_pol,
+        False)
     expect("invalid-text-not-json-pass-chunk",
            doc_sql("text", "{not json \\u0042Anna"), doc_pol,
            False, extra=("--chunk", "7"))
@@ -223,19 +227,22 @@ def main():
                f"({NAME}, `doc` text) ENGINE=InnoDB;\n"
                f"INSERT INTO `t` VALUES ('Anna',{hex_doc});\n")
     expect("text-hex-json", hex_sql, doc_pol, True)
-    # documented bounds: scalar / bare escapes in text are
-    # raw/canonical only, and the receipt warning says so
-    r, _dst = expect("text-scalar-bound",
-                     doc_sql("text", '"\\u201cAnna\\u201d"'),
-                     doc_pol, False)
+    # v16: scalar / bare escapes in text are whole-text
+    # JSON-unescaped and searched (were raw-only passes in
+    # v14); the kept_text receipt warning states the bound
+    expect("text-scalar-bound",
+           doc_sql("text", '"\\u201cAnna\\u201d"'),
+           doc_pol, True)
     check("kept_text warning states JSON bound",
-          b"warning kept_text=`synthetic`.`t`.`doc`" in r.stderr
-          and b"valid JSON object/array" in r.stderr
-          and b"raw/canonical" in r.stderr,
-          r.stderr.decode(errors="replace"))
+          b"warning kept_text=`synthetic`.`t`.`doc`"
+          in r_invalid.stderr
+          and b"valid JSON" in r_invalid.stderr
+          and b"whole-text JSON-unescaped" in r_invalid.stderr
+          and b"percent/HTML" in r_invalid.stderr,
+          r_invalid.stderr.decode(errors="replace"))
     expect("text-bare-escape-bound",
            doc_sql("text", "\\u201cAnna\\u201d"), doc_pol,
-           False)
+           True)
 
     # --- 5: scoped leak-ok independence, member vs value ---
     scoped_sql = ("USE `synthetic`;\nCREATE TABLE `t` "

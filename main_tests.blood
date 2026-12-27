@@ -719,65 +719,65 @@ test "v13 trimmed needle, json decoded strings, null 0x trim" {
 
 test "v14 json member names, kept text json, bloom cap" {
     // member name decoded as well as string values
-    let (m, mk) = kept_json_strings("json", std.bytes.of_str(
+    let (m, mk, _st1) = kept_json_entries("json", std.bytes.of_str(
         "{\"\\u0041nna\":1}"))
     assert m.len() == 1
         && bytes_eq(m[0], std.bytes.of_str("Anna"))
         && mk[0] == 1
     // duplicate member names: both entries, searched separately
-    let (dup, dupk) = kept_json_strings("longtext", std.bytes.of_str(
+    let (dup, dupk, _st2) = kept_json_entries("longtext", std.bytes.of_str(
         "{\"\\u0041nna\":1,\"\\u0041nna\":2}"))
     assert dup.len() == 2 && dupk[0] == 1 && dupk[1] == 1
     // nested numeric/string arrays: the string is found,
     // numbers need no decoding (raw search covers them)
-    let (nest, nestk) = kept_json_strings("text", std.bytes.of_str(
+    let (nest, nestk, _st3) = kept_json_entries("text", std.bytes.of_str(
         "{\"a\":[123,[\"\\u0041nna\"]]}"))
     assert nest.len() == 1
         && bytes_eq(nest[0], std.bytes.of_str("Anna"))
     // cross-boundary: Ann + a stay separate entries, never
     // one joined Anna
-    let (cross, crossk) = kept_json_strings("text", std.bytes.of_str(
+    let (cross, crossk, _st4) = kept_json_entries("text", std.bytes.of_str(
         "[\"\\u0041nn\",\"\\u0061\"]"))
     assert cross.len() == 2 && cross[0].len() == 3
         && cross[1].len() == 1
         && crossk[0] == 0 && crossk[1] == 0
     // valid escape pairs: surrogate pair, quote, backslash
-    let (sp, spk) = kept_json_strings("text", std.bytes.of_str(
+    let (sp, spk, _st5) = kept_json_entries("text", std.bytes.of_str(
         "{\"t\":\"\\ud83d\\ude00Anna\"}"))
     assert sp.len() == 1 && sp[0].len() == 8 && sp[0][0] == 240
-    let (qq, qqk) = kept_json_strings("text", std.bytes.of_str(
+    let (qq, qqk, _st6) = kept_json_entries("text", std.bytes.of_str(
         "{\"t\":\"\\\"Anna\\\"\"}"))
     assert qq.len() == 1 && qq[0].len() == 6 && qq[0][0] == 34
     // kept text: whole valid object/array only, leading
     // whitespace allowed; scalar/bare/malformed stay raw-only
-    let (lw, _lwk) = kept_json_strings("text",
+    let (lw, _lwk, _st7) = kept_json_entries("text",
         std.bytes.of_str(
         "  {\"t\":\"\\u201cAnna\\u201d\"}"))
     assert lw.len() == 1
-    let (ta, _tak) = kept_json_strings("text",
+    let (ta, _tak, _st8) = kept_json_entries("text",
         std.bytes.of_str("[\"\\u201cAnna\\u201d\"]"))
     assert ta.len() == 1
-    let (sc, _sck) = kept_json_strings("text",
+    let (sc, _sck, _st9) = kept_json_entries("text",
         std.bytes.of_str("\"\\u201cAnna\\u201d\""))
     assert sc.len() == 0
-    let (be, _bek) = kept_json_strings("text",
+    let (be, _bek, _st10) = kept_json_entries("text",
         std.bytes.of_str("\\u201cAnna\\u201d"))
     assert be.len() == 0
-    let (ij, _ijk) = kept_json_strings("text",
+    let (ij, _ijk, _st11) = kept_json_entries("text",
         std.bytes.of_str("{not json \\u0042Anna"))
     assert ij.len() == 0
-    let (mj, _mjk) = kept_json_strings("text",
+    let (mj, _mjk, _st12) = kept_json_entries("text",
         std.bytes.of_str("{\"t\":\"\\u0041nna\",}"))
     assert mj.len() == 0
     // known JSON column: scalar decodes, malformed does not
-    let (js, _jsk) = kept_json_strings("json",
+    let (js, _jsk, _st13) = kept_json_entries("json",
         std.bytes.of_str("\"\\u201cAnna\\u201d\""))
     assert js.len() == 1
-    let (jm, _jmk) = kept_json_strings("json",
+    let (jm, _jmk, _st14) = kept_json_entries("json",
         std.bytes.of_str("{\"t\":\"Anna\",}"))
     assert jm.len() == 0
     // non-text types never JSON-decode here
-    let (bl, _blk) = kept_json_strings("blob",
+    let (bl, _blk, _st15) = kept_json_entries("blob",
         std.bytes.of_str("{\"t\":\"\\u0041nna\"}"))
     assert bl.len() == 0
     // plain-literal peek
@@ -835,19 +835,19 @@ test "v15 ascii json needle, member kind" {
     // escape-free member name is an entry, kind 1; the
     // escape-free value beside it is not, an escaped value
     // is kind 0; a member name under 4 bytes is skipped
-    let (pm, pmk) = kept_json_strings("text",
+    let (pm, pmk, _st16) = kept_json_entries("text",
         std.bytes.of_str("{\"price\":10}"))
     assert pm.len() == 1 && pmk[0] == 1
         && bytes_eq(pm[0], std.bytes.of_str("price"))
-    let (pv, _pvk) = kept_json_strings("text",
+    let (pv, _pvk, _st17) = kept_json_entries("text",
         std.bytes.of_str("{\"buyer\":\"Price\"}"))
     assert pv.len() == 1
         && bytes_eq(pv[0], std.bytes.of_str("buyer"))
-    let (ev, evk) = kept_json_strings("text",
+    let (ev, evk, _st18) = kept_json_entries("text",
         std.bytes.of_str("{\"buyer\":\"\\u0050rice\"}"))
     assert ev.len() == 2 && evk[0] == 1 && evk[1] == 0
         && bytes_eq(ev[1], std.bytes.of_str("Price"))
-    let (sm, _smk) = kept_json_strings("text",
+    let (sm, _smk, _st19) = kept_json_entries("text",
         std.bytes.of_str("{\"a\":1,\"bc\":2}"))
     assert sm.len() == 0
 }
@@ -898,4 +898,92 @@ test "v15 snapshot fragment shapes" {
     let (k0, _d0, _n0) = cond_snapshot_fragment(
         unknown, 0, unknown.len())
     assert k0 == 0
+}
+
+test "v16 whole-text unescape, iterative json depth" {
+    // one pass: \n escape becomes a real newline boundary
+    let p1 = whole_unescape_passes(
+        std.bytes.of_str("Hello,\\nAnna"))
+    assert p1.len() == 1 && p1[0][6] == 10
+        && bytes_eq(p1[0][7..11],
+                    std.bytes.of_str("Anna"))
+    // \r and \t likewise; \uXXXX decodes; an unknown
+    // escape decodes to the escaped byte (safe side)
+    assert json_unescape_whole(
+        std.bytes.of_str("\\rAnna"))[0] == 13
+    assert json_unescape_whole(
+        std.bytes.of_str("\\tAnna"))[0] == 9
+    assert bytes_eq(json_unescape_whole(
+        std.bytes.of_str("\\u0041nna")),
+        std.bytes.of_str("Anna"))
+    assert bytes_eq(json_unescape_whole(
+        std.bytes.of_str("C:\\nanna"))[2..3],
+        std.bytes.of_str("\n"))
+    // no backslash, no passes; a lone trailing backslash
+    // changes nothing and stops
+    assert whole_unescape_passes(
+        std.bytes.of_str("plain Anna")).len() == 0
+    assert whole_unescape_passes(
+        std.bytes.of_str("trail\\")).len() == 0
+    // nested levels need later passes, capped at 3
+    let nest = whole_unescape_passes(std.bytes.of_str(
+        "{\\\"body\\\":\\\"Hello,\\\\nAnna\\\"}"))
+    assert nest.len() == 2 && nest[1][15] == 10
+    // a decoded entry with JSON structure gets passes; a
+    // plain literal-backslash entry does not (escape
+    // levels inside a valid document stay distinguished)
+    assert nested_unescape_passes(
+        std.bytes.of_str("\\nAnna")).len() == 0
+    assert nested_unescape_passes(std.bytes.of_str(
+        "{\"body\":\"Hello,\\nAnna\"}")).len() == 1
+    // iterative validity: shallow valid, malformed, and
+    // the depth boundary (scalar inside 100 arrays is
+    // depth 100 = status 1; 101 and 500 are status 2,
+    // valid-but-over-limit, never malformed)
+    assert json_status(std.bytes.of_str(
+        "{\"a\":[1,\"x\",true,null]}")) == 1
+    assert json_status(std.bytes.of_str("{not json}")) == 0
+    assert json_status(std.bytes.of_str("[1,]")) == 0
+    assert json_status(std.bytes.of_str("")) == 0
+    for depth in [99u64, 100, 101, 500] {
+        let doc = ""
+        for _i in 0..depth { doc.push("[") }
+        doc.push("\"Hello,\\nAnna\"")
+        for _i in 0..depth { doc.push("]") }
+        let want = if depth > 100 { 2 } else { 1 }
+        assert json_status(std.bytes.of_str(doc)) == want
+        assert json_valid(std.bytes.of_str(doc))
+    }
+    // malformed at depth is still malformed, not over-limit
+    let bad = ""
+    for _i in 0..101 { bad.push("[") }
+    bad.push("\"x\"")
+    for _i in 0..100 { bad.push("]") }
+    assert json_status(std.bytes.of_str(bad)) == 0
+    // object member at depth: 99 wrappers + inner object
+    // puts the member value at depth 100 (status 1); 100
+    // wrappers is status 2 and the member name still
+    // decodes as a kind-1 entry
+    for wrap in [99u64, 100, 499] {
+        let doc = ""
+        for _i in 0..wrap { doc.push("{\"a\":") }
+        doc.push("{\"\\u0050rice\":10}")
+        for _i in 0..wrap { doc.push("}") }
+        let want = if wrap > 99 { 2 } else { 1 }
+        assert json_status(std.bytes.of_str(doc)) == want
+        let (strs, kinds, st) = kept_json_entries("text",
+            std.bytes.of_str(doc))
+        assert st == want && strs.len() == 1
+            && kinds[0] == 1
+            && bytes_eq(strs[0],
+                        std.bytes.of_str("Price"))
+    }
+    // kept entries: malformed and scalar-in-text report
+    // status 0 (caller whole-text-unescapes those)
+    let (_s1, _k1, st1) = kept_json_entries("text",
+        std.bytes.of_str("{\"t\":\"Anna\",}"))
+    assert st1 == 0
+    let (_s2, _k2, st2) = kept_json_entries("text",
+        std.bytes.of_str("\"\\u201cAnna\\u201d\""))
+    assert st2 == 0
 }
