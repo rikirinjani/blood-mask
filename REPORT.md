@@ -1556,3 +1556,184 @@ remains whole-value and bounded as stated in the README.
   multi-million-row shapes (~0.5-1 GiB) remain untested.
 - Disk estimate remains a heuristic; extreme shapes past
   it refuse closed naming --disk-budget.
+
+## Round 15 — ASCII-only JSON needle, hit kind, snapshot surroundings (2026-12-27)
+
+Local only, synthetic data only; nothing published/pushed,
+no Common Room post from this build. External review
+(Duet seq912, plus seq924 for the snapshot producer; Dots
+quota depleted, no Dots review this round). Experimental,
+unaudited `std.crypto`, no absence claim: the leak search
+remains whole-value and bounded as stated in the README.
+HMAC prefix stays `blood-mask/v6`, pseudonyms still join.
+
+### What was fixed
+
+- JSON-escaped non-ASCII leak (seq912 point 1, the real
+  gap): a masked `José Example` leaked when the kept copy
+  was JSON-escaped inside text no whole-document JSON
+  decode reaches -- nested JSON
+  (`{"payload":"{\"t\":\"Jos\\u00e9 Example\"}"}`),
+  JSON-lines, truncated JSON, and a log prefix
+  (`ERROR {"t":"Jos\\u00e9 Example"}`). Reproduced first on
+  v14: the nested shape passed (rc 0) plain and `--chunk`;
+  the other three already refused in the plain SQL-literal
+  spelling through the raw canonical form, but leaked
+  hex-spelled. Fix: every non-ASCII original also stages
+  its ASCII-only JSON form (ensure-ascii `\\uXXXX`,
+  surrogate pairs above U+FFFF, the `\\/` variant when the
+  original contains a slash, plus the SQL-escaped raw
+  forms) in the decoded kept-value needle set, searched
+  in the SQL-decoded kept value and in every JSON-decoded
+  string; hex digits compare case-insensitively through
+  the existing ASCII case-insensitive search. Pure-ASCII
+  originals stage nothing extra, and the v13/v14 decoding
+  stays (curly-quote and `\\u0041nna` cases still need it;
+  malformed escaped ASCII `{"\\u0041nna":1,}` still passes
+  raw-only). The trailing-space trimmed variant stages
+  its ASCII form too. Gate15: all four shapes refuse with
+  the sentinel output untouched, plain streaming, `--chunk`
+  (in-memory pipeline), hex-spelled, MariaDB
+  `longtext`+`json_valid` and MySQL `json` forms, and at
+  spill scale (30k distinct long originals); the same four
+  shapes with `José Other` pass in every mode. Uppercase
+  `\\u00E9`, an emoji surrogate pair, `José/Example` in
+  both `\\/` and plain-slash ensure-ascii spellings, and
+  scoped `leak-ok=` (allowing the name source passes the
+  nested shape, allowing another source still refuses)
+  are covered. Bound, stated in README/help/receipt
+  warning: a copy mixing raw non-ASCII bytes with `\\u`
+  escapes for other characters of the same original in
+  such a shape is not caught by this needle (whole-valid-
+  JSON decoding still catches it there); percent/HTML and
+  comment/DDL/header copies remain raw/canonical only.
+- Refusal hit kind (seq912 point 3): leak refusals now
+  add `hit=member_name` or `hit=value`, never the matched
+  text. Member names of at least 4 bytes are decoded
+  entries even when escape-free, decoded entries carry a
+  kind through both pipelines (in-memory, streaming AC,
+  short-needle Bloom and long-needle join paths), the
+  JSON-decoded entries precede the whole SQL-decoded
+  value, and the decoded search runs before the raw
+  search so the attribution reported is the member name
+  when that is where the match is. Gate15: masked `Price`
+  against kept `{"price":10}` refuses `hit=member_name`
+  and against `{"buyer":"Price"}` refuses `hit=value`,
+  plain, `--chunk`, hex-spelled, escaped member/value
+  (`\\u0050rice`), nested object, array value, MariaDB /
+  MySQL `json` / varchar forms, 30k spill, and a 120k
+  distinct-short-code Bloom-scale member case; neither
+  `Price` nor `price` appears in stderr. Bound, stated in
+  README: `hit=member_name` only for a decoded member
+  name of a valid JSON document; a key inside
+  malformed/nested JSON text reports `hit=value`.
+- Snapshot view/trigger surroundings (seq924): real
+  mysqldump/mariadb-dump dumps with a view or trigger
+  refused `--snapshot` on the surrounding lines. Snapshot
+  mode now accepts them by exact fragment shape
+  (`cond_snapshot_fragment` classifier plus
+  `snapshot_set_allowed`): conditional
+  `/*!50001 DROP VIEW IF EXISTS ...*/`, the multi-line
+  stand-in `CREATE VIEW ... AS SELECT 1 AS ...`, the
+  saved/restore `SET @saved_cs_results` /
+  `@saved_col_connection` / `@saved_cs_client` lines and
+  their charset/collation assignments on a snapshot
+  charset, the final `CREATE ALGORITHM=...` /
+  `DEFINER=... SQL SECURITY ...` / `VIEW ... AS select
+  ...` fragments, and for a trigger the same
+  `/*!50003 SET ... */` lines plus
+  `SET @saved_sql_mode = @@sql_mode`, the trigger's own
+  `SET sql_mode = '<mode list>'`, its restore, and the
+  split `/*!50003 CREATE*/ /*!50017 DEFINER=...*/
+  /*!50003 TRIGGER ... BEFORE|AFTER
+  INSERT|UPDATE|DELETE ON ... FOR EACH ROW ... */;;`
+  fragments inside `DELIMITER ;;` (also without
+  DELIMITER, and the plain-SET spellings). `!skip` lines
+  are deduplicated per database/name/reason, so a view
+  written twice (stand-in, then final) is named once; a
+  view and trigger sharing a name both emit. No view or
+  trigger body/definer/mode text appears in the stream.
+  The SET lines are not modelled as session state:
+  a following `'a\\b'` value still reads as `a\\b`.
+  Gate15 synthetic server-shaped dump (table `g`, view,
+  trigger, table `h` after): snapshot passes, view and
+  trigger each named once in `!skip`, both tables counted
+  with the `a\\b` value exact, mask/values still refuse
+  the same dump. Unknown conditional fragments still
+  refuse with empty stdout: GRANT, conditional CREATE
+  PROCEDURE, `@saved_evil`, `character_set_results=gbk`,
+  `sql_mode` naming `NO_BACKSLASH_ESCAPES`/`ANSI_QUOTES`,
+  a lone CREATE or DEFINER fragment, malformed TRIGGER /
+  DROP VIEW / VIEW fragments, arbitrary SET.
+- 8M rows x 4 masked columns (seq912 point 2,
+  `stress15.py 8`, isolated child RSS, default disk
+  budget, synthetic): id + email + phone + city masked,
+  8M distinct values each (32M masked originals), kept
+  note, input 756,690,159 B. **Passes** the default
+  budget: rc 0, disk budget/estimate 7,019,926,631 B,
+  `peak_observed` 6,941,896,043 B (~9.17x input, 99% of
+  the default budget), wall 340.4 s, isolated RSS
+  57.4 MiB (phases MiB: stream 4.0, distinct 8.8,
+  collision 29.0, bloom built 42.0, bloom scan 46.0,
+  leak 57.4); distinct counts exact per column, sampled
+  originals absent, no work-dir leftovers, generated
+  files deleted. A 1M-row smoke of the same shape:
+  input 91,669,859 B, peak 858,861,523 B (9.37x input,
+  83% of budget), 38.2 s, 25.9 MiB RSS. README keeps the
+  three shapes distinct -- 1.4M rows four masked columns
+  + kept note, 8M distinct-phone rows one masked column
+  (40.1 MiB RSS, ~1.35 GB peak), and this 8M-row
+  four-column shape -- and states the 99%-of-budget
+  margin, so a slightly different shape at this size may
+  refuse and need a raised `--disk-budget`. RSS at this
+  shape is above the 50 MiB target the one-column phone
+  shape meets; stated, not hidden.
+
+### Gate results
+
+- blood check ok; blood test 29/29 (new v15 unit tests:
+  ASCII JSON modes/forms incl. slash and surrogate pair,
+  member-name kind, snapshot fragment kinds and exact
+  surrounding-SET forms); blood lint rc 1 (321 advice/
+  warning lines, pre-existing style).
+- gate 14/14 refused+sentinel, gate2 55/55, gate3 30/30,
+  gate4 21/21, gate5 30/30, gate6 23/23, gate7 32/32,
+  gate8 17/17, gate9 35/35, gate10 25/25, gate11 43/43,
+  gate12 38/38, gate13 33/33 (1.1-1.4M rows pass the
+  default budget; 1.4M peak 1,361,662,491 B, wall 63.1 s),
+  gate14 64/64, gate15 **98/98**.
+- Files: `main.blood`, `main_tests.blood`, `gate15.py`
+  (new), `stress15.py` (new), `README.md`, `REPORT.md`,
+  rebuilt `mask` binary, generated `fixtures15/`/`out15/`
+  gate artefacts. Nothing else touched; no push, no
+  Common Room post.
+
+### Failed / untested / not taken (v15)
+
+- No local MariaDB/MySQL server on this machine, so the
+  snapshot surroundings and JSON-column forms are
+  synthetic server-shaped fixtures built from the
+  external real-server (MySQL 8.0.46 / MariaDB 10.11.14)
+  report, not a local load gate; Delta-side exit 1 /
+  `skipped_items` behaviour is the reviewer's check to
+  re-run against this producer.
+- Mixed raw/escaped non-ASCII spellings in nested /
+  JSON-lines / truncated / log-prefix shapes, percent/
+  HTML encodings, and comment/DDL/header copies remain
+  outside the ASCII-needle bound (README states it).
+  Originals whose escaped form exceeds the existing
+  4 MiB escaped-form bound stage no ASCII form either.
+- `hit=member_name` attribution is valid-JSON-document
+  only; malformed/nested keys report `hit=value`.
+  `leak_matches` can count a member-name entry and the
+  whole decoded value separately for one logical key in
+  transformed (e.g. hex) spellings; the hit kind follows
+  the first reported match.
+- Larger than 8M rows x 4 masked columns is untested;
+  at that shape the default budget margin is 1%, and RSS
+  (57.4 MiB) is above the one-column 50 MiB target.
+  Bloom-cap saturation cost at still larger needle
+  counts remains candidate spill/time under the disk
+  budget, exact verification unchanged.
+- Disk estimate remains a heuristic; shapes past it
+  refuse closed naming --disk-budget.

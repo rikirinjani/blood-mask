@@ -1,6 +1,31 @@
 namespace mask
 
-// blood-mask v14 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v15 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v15 (external review): a non-ASCII original also stages its
+// ASCII-only JSON form (ensure-ascii \\uXXXX, surrogate pairs
+// above U+FFFF, plus the \\/ form when it contains a slash) in
+// the decoded kept-value needle set, searched in the SQL-decoded
+// kept value and in every JSON-decoded string -- so a
+// JSON-escaped copy inside nested JSON, JSON-lines, truncated
+// JSON or a log prefix refuses even though no whole valid JSON
+// document decodes there (the v13/v14 decoding stays: curly
+// quotes and \\u0041nna still need it; hex digits compare
+// case-insensitively through the ASCII case-insensitive search).
+// Pure-ASCII originals stage nothing extra. Leak refusals add
+// hit=member_name|value (never the text): member_name only for
+// a match in a decoded member name of a valid JSON document
+// (member names are now decoded entries even when escape-free,
+// at least 4 bytes; the decoded search runs before the raw
+// search so that attribution is the one reported), value for
+// every other hit. Snapshot mode also accepts the real
+// mysqldump/mariadb-dump view/trigger surrounding lines by
+// exact fragment shape (conditional DROP VIEW, multi-line
+// stand-in CREATE VIEW, saved/restore SET lines, the
+// trigger sql_mode, split CREATE/DEFINER/TRIGGER fragments),
+// naming each skipped object once with no body text emitted;
+// unknown conditional fragments still refuse, and the SET
+// lines are not modelled as session state. HMAC prefix
+// stays blood-mask/v6.
 // v14 (external review): JSON object member names are searched
 // decoded as well as string values (a kept {"\\u0041nna":1}
 // refuses a masked Anna; duplicate member names, nested
@@ -685,7 +710,9 @@ fn check_cond(data: [u8], starts: Vec<u64>, ends: Vec<u64>, t: u64,
     let e = ends[t] - 2 // before */
     let p = s + 3 // after /*! 
     while p < e && is_digit(data[p]) { p += 1 }
-    if !sql_mode_ok(data, s, ends[t]) {
+    if !sql_mode_ok(data, s, ends[t])
+        && !(snapshot && snapshot_set_allowed(
+                 cond_inner_norm(data, s, ends[t]))) {
         return (false, s, "unsupported session SQL_MODE (closed)")
     }
     let (ok, q) = count_quoted(data, p, e)
@@ -710,6 +737,9 @@ fn check_cond(data: [u8], starts: Vec<u64>, ends: Vec<u64>, t: u64,
         // of refusing the whole dump (Delta v5)
         words.push("VIEW")
         words.push("PARTITION")
+        let (frag_kind, _fdb, _fname) =
+            cond_snapshot_fragment(data, s, ends[t])
+        if frag_kind == 6 { words.push("TRIGGER") }
     }
     for wi in 0..words.len() {
         let kb = std.bytes.of_str(words[wi])
@@ -1141,7 +1171,10 @@ fn validate_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             return (false, starts[first], "ALTER of unknown object (closed)")
         }
     } else if word_is(data, kinds, starts, ends, first, "SET") {
-        if !sql_mode_ok(data, starts[first], ends[b - 1]) {
+        if !sql_mode_ok(data, starts[first], ends[b - 1])
+            && !(snapshot && snapshot_set_allowed(
+                     normalised(data, starts[first],
+                                ends[b - 1]))) {
             return (false, starts[first],
                     "unsupported session SQL_MODE (closed)")
         }
@@ -1653,6 +1686,10 @@ struct Ctx {
     // OLD=NEW) renames a database in --values/--snapshot
     // output only; internal names and policy are untouched.
     snapshot: bool, snap_lines: Vec<str>, fk_grp: Vec<u64>,
+    // !skip lines already emitted (db/name/reason hex key):
+    // a view appears as stand-in and final definition and
+    // must be named once in the snapshot stream
+    skip_keys: Vec<str>,
     db_map_old: Vec<str>, db_map_new: Vec<str>
 }
 
@@ -2193,6 +2230,444 @@ fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
         return true
     }
     false
+}
+
+// Snapshot-only surrounding SET forms (Delta v6 review): the
+// saved/restore lines mysqldump/mariadb-dump write around a
+// view or trigger definition, plus the trigger's own
+// sql_mode. Nothing is loaded from a snapshot stream and
+// these assignments are not modelled as session state: the
+// parser keeps reading later literals with backslash escapes
+// exactly as before, so a following 'a\\b' value still reads
+// as a\b. A sql_mode naming NO_BACKSLASH_ESCAPES or
+// ANSI_QUOTES still refuses (it would change how the dump
+// itself is read), as does any other SET assignment.
+fn snapshot_set_assignment(part: str) -> bool {
+    let exact: Vec<str> = [
+        "@SAVED_CS_CLIENT=@@CHARACTER_SET_CLIENT",
+        "@SAVED_CS_RESULTS=@@CHARACTER_SET_RESULTS",
+        "@SAVED_COL_CONNECTION=@@COLLATION_CONNECTION",
+        "@SAVED_SQL_MODE=@@SQL_MODE",
+        "CHARACTER_SET_CLIENT=@SAVED_CS_CLIENT",
+        "CHARACTER_SET_RESULTS=@SAVED_CS_RESULTS",
+        "COLLATION_CONNECTION=@SAVED_COL_CONNECTION",
+        "SQL_MODE=@SAVED_SQL_MODE"]
+    for i in 0..exact.len() {
+        if part == exact[i] { return true }
+    }
+    let b = std.bytes.of_str(part)
+    // CHARACTER_SET_CLIENT=<charset> /
+    // CHARACTER_SET_RESULTS=<charset>, snapshot charsets only
+    let cs_prefixes: Vec<str> = ["CHARACTER_SET_CLIENT=",
+                                 "CHARACTER_SET_RESULTS="]
+    for pi in 0..cs_prefixes.len() {
+        let pre = cs_prefixes[pi].clone()
+        if part.starts_with(pre.clone())
+            && part.len() > pre.len() {
+            let cs = lower_str(part[pre.len()..part.len()]
+                                   .clone())
+            return cs == "utf8mb4" || cs == "utf8"
+                || cs == "utf8mb3" || cs == "latin1"
+                || cs == "ascii" || cs == "binary"
+        }
+    }
+    // COLLATION_CONNECTION=<collation> on a snapshot charset
+    let coll_pre = "COLLATION_CONNECTION="
+    if part.starts_with(coll_pre)
+        && part.len() > coll_pre.len() {
+        let coll = lower_str(part[coll_pre.len()..part.len()]
+                                 .clone())
+        let cb = std.bytes.of_str(coll)
+        let pre_b: Vec<u8> = []
+        let i: u64 = 0
+        while i < cb.len() && cb[i] != 95 {
+            if !(is_alpha(cb[i]) || is_digit(cb[i])) {
+                return false
+            }
+            pre_b.push(cb[i])
+            i += 1
+        }
+        if i >= cb.len() { return false }
+        for k in i..cb.len() {
+            if !(is_alpha(cb[k]) || is_digit(cb[k])
+                 || cb[k] == 95) {
+                return false
+            }
+        }
+        let cs = (try std.text.from_utf8(pre_b)).ok() ?? ""
+        return cs == "utf8mb4" || cs == "utf8"
+            || cs == "utf8mb3" || cs == "latin1"
+            || cs == "ascii" || cs == "binary"
+    }
+    // SQL_MODE='<mode>[,<mode>...]' (the trigger's own mode
+    // list; empty allowed), never a lexing-changing mode
+    let mode_pre = "SQL_MODE="
+    if part.starts_with(mode_pre) && b.len() > mode_pre.len() + 1 {
+        let q = b[mode_pre.len()]
+        if (q == 39 || q == 34) && b[b.len() - 1] == q {
+            if contains_upper(b, 0, b.len(),
+                              "NO_BACKSLASH_ESCAPES")
+                || contains_upper(b, 0, b.len(),
+                                  "ANSI_QUOTES") {
+                return false
+            }
+            for k in mode_pre.len() + 1..b.len() - 1 {
+                if !(is_alpha(b[k]) || is_digit(b[k])
+                     || b[k] == 95 || b[k] == 44) {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    false
+}
+
+// Whole normalised SET statement/fragment of the snapshot
+// surrounding forms above (one or more assignments, split on
+// commas outside quotes so a sql_mode list stays one part).
+fn snapshot_set_allowed(norm: str) -> bool {
+    let b = std.bytes.of_str(norm)
+    if b.len() < 4 || norm[0..3].clone() != "SET" {
+        return false
+    }
+    let start: u64 = 3
+    let i: u64 = 3
+    let in_quote = false
+    let quote: u8 = 0
+    while i <= b.len() {
+        if i < b.len() && (b[i] == 39 || b[i] == 34) {
+            if !in_quote {
+                in_quote = true
+                quote = b[i]
+            } else if b[i] == quote {
+                in_quote = false
+            }
+        }
+        if i == b.len() || (b[i] == 44 && !in_quote) {
+            if i == start { return false }
+            if !snapshot_set_assignment(
+                    norm[start..i].clone()) {
+                return false
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    !in_quote
+}
+
+// Inner-text cursor helpers for one /*!digits ... */ token,
+// used only to classify snapshot view/trigger fragments by
+// shape. The definition/body text is never emitted.
+fn cond_skip_ws(data: [u8], p0: u64, e: u64) -> u64 {
+    let p = p0
+    while p < e && is_ws(data[p]) { p += 1 }
+    p
+}
+
+fn cond_read_word(data: [u8], p0: u64, e: u64) -> (str, u64) {
+    let p = cond_skip_ws(data, p0, e)
+    let out: Vec<u8> = []
+    while p < e && (is_alpha(data[p]) || data[p] == 95) {
+        out.push(upper(data[p]))
+        p += 1
+    }
+    ((try std.text.from_utf8(out)).ok() ?? "", p)
+}
+
+fn cond_read_ident(data: [u8], p0: u64, e: u64)
+        -> (str, u64, bool) {
+    let p = cond_skip_ws(data, p0, e)
+    let out: Vec<u8> = []
+    if p < e && data[p] == 96 {
+        p += 1
+        while p < e {
+            if data[p] == 96 {
+                if p + 1 < e && data[p + 1] == 96 {
+                    out.push(96)
+                    p += 2
+                } else {
+                    p += 1
+                    let name = (try std.text.from_utf8(out))
+                        .ok() ?? ""
+                    return (name.clone(), p, name != "")
+                }
+            } else {
+                out.push(data[p])
+                p += 1
+            }
+        }
+        return ("", p, false)
+    }
+    while p < e && is_word_char(data[p]) {
+        out.push(data[p])
+        p += 1
+    }
+    let name = (try std.text.from_utf8(out)).ok() ?? ""
+    (name.clone(), p, name != "")
+}
+
+fn cond_read_qname(data: [u8], p0: u64, e: u64)
+        -> (str, str, u64, bool) {
+    let (first, p, ok) = cond_read_ident(data, p0, e)
+    if !ok { return ("", "", p, false) }
+    let q = cond_skip_ws(data, p, e)
+    if q < e && data[q] == 46 {
+        let (second, p2, ok2) = cond_read_ident(data, q + 1, e)
+        if !ok2 { return ("", "", p2, false) }
+        return (first, second, p2, true)
+    }
+    ("", first, p, true)
+}
+
+fn cond_expect_word(data: [u8], p0: u64, e: u64, want: str)
+        -> (bool, u64) {
+    let (word, p) = cond_read_word(data, p0, e)
+    (word == want, p)
+}
+
+// DEFINER value after the DEFINER word: =CURRENT_USER or
+// =<user>@<host> (backtick, bare or single-quoted parts).
+fn cond_skip_definer(data: [u8], p0: u64, e: u64)
+        -> (bool, u64) {
+    let p = cond_skip_ws(data, p0, e)
+    if p >= e || data[p] != 61 { return (false, p) }
+    p = cond_skip_ws(data, p + 1, e)
+    let (word, p2) = cond_read_word(data, p, e)
+    if word == "CURRENT" {
+        // CURRENT_USER lexes as one word with the underscore
+        return (false, p2)
+    }
+    if word == "CURRENT_USER" { return (true, p2) }
+    // user part, then @, then host part
+    let part: u64 = 0
+    while part < 2 {
+        p = cond_skip_ws(data, p, e)
+        if p < e && data[p] == 39 {
+            p += 1
+            let closed = false
+            while p < e {
+                if data[p] == 39 {
+                    if p + 1 < e && data[p + 1] == 39 {
+                        p += 2
+                    } else {
+                        p += 1
+                        closed = true
+                        break
+                    }
+                } else if data[p] == 92 && p + 1 < e {
+                    p += 2
+                } else {
+                    p += 1
+                }
+            }
+            if !closed { return (false, p) }
+        } else {
+            let (_name, p3, ok) = cond_read_ident(data, p, e)
+            if !ok { return (false, p3) }
+            p = p3
+        }
+        p = cond_skip_ws(data, p, e)
+        if part == 0 {
+            if p >= e || data[p] != 64 { return (false, p) }
+            p += 1
+        }
+        part += 1
+    }
+    (true, p)
+}
+
+fn cond_skip_algorithm(data: [u8], p0: u64, e: u64)
+        -> (bool, u64) {
+    // p0 is just past the ALGORITHM word
+    let p = cond_skip_ws(data, p0, e)
+    if p >= e || data[p] != 61 { return (false, p) }
+    let (word, p2) = cond_read_word(data, p + 1, e)
+    (word == "UNDEFINED" || word == "MERGE"
+        || word == "TEMPTABLE", p2)
+}
+
+fn cond_skip_sql_security(data: [u8], p0: u64, e: u64)
+        -> (bool, u64) {
+    // optional SQL SECURITY DEFINER|INVOKER; (true, p0) when
+    // absent, (false, _) when present but malformed
+    let (word, p) = cond_read_word(data, p0, e)
+    if word != "SQL" { return (true, p0) }
+    let (ok1, p1) = cond_expect_word(data, p, e, "SECURITY")
+    if !ok1 { return (false, p1) }
+    let (who, p2) = cond_read_word(data, p1, e)
+    (who == "DEFINER" || who == "INVOKER", p2)
+}
+
+// VIEW/TRIGGER tail, or the end of the fragment (a pending
+// CREATE/DEFINER/ALGORITHM fragment whose object follows in
+// the next fragment of the same statement). Returns
+// (kind, db, name): 5 view, 6 trigger, pending_kind at end,
+// 0 anything else.
+fn cond_object_tail(data: [u8], p0: u64, e: u64,
+                    pending_kind: u64) -> (u64, str, str) {
+    let p = cond_skip_ws(data, p0, e)
+    if p >= e { return (pending_kind, "", "") }
+    let (word, p1) = cond_read_word(data, p, e)
+    if word == "VIEW" {
+        let (db, name, p2, ok) = cond_read_qname(data, p1, e)
+        if !ok { return (0, "", "") }
+        p2 = cond_skip_ws(data, p2, e)
+        if p2 < e && data[p2] == 40 {
+            // optional view column list
+            let depth: u64 = 0
+            while p2 < e {
+                if data[p2] == 40 { depth += 1 }
+                if data[p2] == 41 {
+                    depth -= 1
+                    if depth == 0 { p2 += 1; break }
+                }
+                p2 += 1
+            }
+            if depth != 0 { return (0, "", "") }
+        }
+        let (ok_as, p3) = cond_expect_word(data, p2, e, "AS")
+        if !ok_as { return (0, "", "") }
+        let (sel, _p4) = cond_read_word(data, p3, e)
+        if sel != "SELECT" && sel != "WITH" {
+            return (0, "", "")
+        }
+        return (5, db, name)
+    }
+    if word == "TRIGGER" {
+        let (db, name, p2, ok) = cond_read_qname(data, p1, e)
+        if !ok { return (0, "", "") }
+        let (timing, p3) = cond_read_word(data, p2, e)
+        if timing != "BEFORE" && timing != "AFTER" {
+            return (0, "", "")
+        }
+        let (event, p4) = cond_read_word(data, p3, e)
+        if event != "INSERT" && event != "UPDATE"
+            && event != "DELETE" {
+            return (0, "", "")
+        }
+        let (ok_on, p5) = cond_expect_word(data, p4, e, "ON")
+        if !ok_on { return (0, "", "") }
+        let (_tdb, _tname, p6, ok_t) = cond_read_qname(
+            data, p5, e)
+        if !ok_t { return (0, "", "") }
+        let (ok_for, p7) = cond_expect_word(data, p6, e, "FOR")
+        let (ok_each, p8) = cond_expect_word(data, p7, e,
+                                             "EACH")
+        let (ok_row, p9) = cond_expect_word(data, p8, e, "ROW")
+        if !ok_for || !ok_each || !ok_row {
+            return (0, "", "")
+        }
+        if cond_skip_ws(data, p9, e) >= e {
+            return (0, "", "")
+        }
+        return (6, db, name)
+    }
+    (0, "", "")
+}
+
+// Classify one conditional fragment for snapshot mode by
+// shape. Returns (kind, db, name): 0 unknown (refuse),
+// 1 DROP VIEW/TRIGGER, 2 surrounding SET, 3 pending
+// CREATE/ALGORITHM fragment, 4 pending DEFINER fragment,
+// 5 view definition, 6 trigger definition. The real
+// mysqldump/mariadb-dump forms are: a multi-line stand-in
+// CREATE VIEW, the final CREATE ALGORITHM / DEFINER / VIEW
+// fragments, and the split CREATE / DEFINER / TRIGGER
+// fragments, each surrounded by the saved/restore SET lines
+// above. Anything else stays unknown and refuses.
+fn cond_snapshot_fragment(data: [u8], s: u64, e: u64)
+        -> (u64, str, str) {
+    if is_maria_cond(data, s, e) { return (0, "", "") }
+    let end = e - 2
+    let p = s + 3
+    while p < end && is_digit(data[p]) { p += 1 }
+    let (word, p1) = cond_read_word(data, p, end)
+    if word == "SET" {
+        if snapshot_set_allowed(cond_inner_norm(data, s, e)) {
+            return (2, "", "")
+        }
+        return (0, "", "")
+    }
+    if word == "DROP" {
+        let (obj, p2) = cond_read_word(data, p1, end)
+        if obj != "VIEW" && obj != "TRIGGER" {
+            return (0, "", "")
+        }
+        let p3 = p2
+        let (w_if, p_if) = cond_read_word(data, p3, end)
+        if w_if == "IF" {
+            let (ok_ex, p_ex) = cond_expect_word(
+                data, p_if, end, "EXISTS")
+            if !ok_ex { return (0, "", "") }
+            p3 = p_ex
+        }
+        let (_db, _name, p4, ok) = cond_read_qname(
+            data, p3, end)
+        if !ok || cond_skip_ws(data, p4, end) < end {
+            return (0, "", "")
+        }
+        return (1, "", "")
+    }
+    if word == "VIEW" || word == "TRIGGER" {
+        return cond_object_tail(data, p, end, 0)
+    }
+    if word == "DEFINER" {
+        let (ok_d, p2) = cond_skip_definer(data, p1, end)
+        if !ok_d { return (0, "", "") }
+        let (ok_s, p3) = cond_skip_sql_security(data, p2, end)
+        if !ok_s { return (0, "", "") }
+        return cond_object_tail(data, p3, end, 4)
+    }
+    if word == "ALGORITHM" {
+        let (ok_a, p2) = cond_skip_algorithm(data, p1, end)
+        if !ok_a { return (0, "", "") }
+        let pending: u64 = 3
+        let (w_next, _pn) = cond_read_word(data, p2, end)
+        if w_next == "DEFINER" {
+            let (_w, p_def) = cond_read_word(data, p2, end)
+            let (ok_d, p3) = cond_skip_definer(data, p_def,
+                                               end)
+            if !ok_d { return (0, "", "") }
+            p2 = p3
+            pending = 4
+        }
+        let (ok_s, p4) = cond_skip_sql_security(data, p2, end)
+        if !ok_s { return (0, "", "") }
+        return cond_object_tail(data, p4, end, pending)
+    }
+    if word == "CREATE" {
+        let p2 = cond_skip_ws(data, p1, end)
+        if p2 >= end { return (3, "", "") }
+        let (w_or, p_or) = cond_read_word(data, p2, end)
+        if w_or == "OR" {
+            let (ok_rep, p_rep) = cond_expect_word(
+                data, p_or, end, "REPLACE")
+            if !ok_rep { return (0, "", "") }
+            p2 = p_rep
+        }
+        let pending: u64 = 3
+        let (w_alg, p_alg) = cond_read_word(data, p2, end)
+        if w_alg == "ALGORITHM" {
+            let (ok_a, p3) = cond_skip_algorithm(data, p_alg,
+                                                 end)
+            if !ok_a { return (0, "", "") }
+            p2 = p3
+        }
+        let (w_def, p_def) = cond_read_word(data, p2, end)
+        if w_def == "DEFINER" {
+            let (ok_d, p3) = cond_skip_definer(data, p_def,
+                                               end)
+            if !ok_d { return (0, "", "") }
+            p2 = p3
+            pending = 4
+        }
+        let (ok_s, p4) = cond_skip_sql_security(data, p2, end)
+        if !ok_s { return (0, "", "") }
+        return cond_object_tail(data, p4, end, pending)
+    }
+    (0, "", "")
 }
 
 fn find_table(ctx: Ctx, db: str, name: str) -> (bool, u64) {
@@ -5019,11 +5494,14 @@ fn trimmed_needle(orig: [u8]) -> Vec<u8> {
 // 5 backslash quotes with literal controls, 6 JSON, 7 JSON
 // ensure-ascii (\uXXXX), 8 JSON with \/ (staged whenever the
 // original contains a slash, v12: a JSON writer may escape
-// every slash even when nothing else needs escaping), 11
+// every slash even when nothing else needs escaping), 9 JSON
+// ensure-ascii with \/ (v15: a non-ASCII original containing
+// a slash, escaped both ways at once), 11
 // backtick doubled, 12 backslash without escaping ", 13
-// doubled quotes with a single backslash, 20-25 SQL-escaped
+// doubled quotes with a single backslash, 20-27 SQL-escaped
 // JSON (a kept JSON value inside a SQL literal; 24/25 are
-// the \/ inner form). A copy escaped
+// the \/ inner form, 26/27 the ensure-ascii+\/ inner form).
+// A copy escaped
 // in a mixed/non-canonical way (one quote \', the next '')
 // is a stated limit in the README. Forms are generated one
 // at a time and deduped by hash, so a value with no special
@@ -5057,6 +5535,9 @@ fn needle_form_modes(bytes: [u8]) -> Vec<u64> {
     }
     if nonascii {
         modes.push(7); modes.push(21); modes.push(23)
+        if slash {
+            modes.push(9); modes.push(26); modes.push(27)
+        }
     }
     if slash {
         // always the slash form (v12), plus its SQL-escaped
@@ -5065,6 +5546,34 @@ fn needle_form_modes(bytes: [u8]) -> Vec<u64> {
         modes.push(8); modes.push(24); modes.push(25)
     }
     if bt { modes.push(11) }
+    modes
+}
+
+// ASCII-only JSON form modes for one original (v15): the
+// ensure-ascii form (mode 7), plus the ensure-ascii+\/ form
+// (mode 9) when the original contains a slash. Empty for a
+// pure-ASCII original (nothing extra is staged) and past the
+// same 4 MiB bound as the other escaped forms. Searched in
+// decoded kept values (SQL-decoded whole value and each
+// JSON-decoded string), where a JSON-escaped non-ASCII copy
+// stands with single backslashes however the surrounding
+// text is shaped -- nested JSON, JSON-lines, truncated JSON,
+// a log prefix -- and no JSON parser has to succeed. The
+// search is ASCII case-insensitive, so \\u00E9 and \\u00e9
+// both match; surrogate pairs come from push_uescape.
+fn ascii_json_modes(bytes: [u8]) -> Vec<u64> {
+    let modes: Vec<u64> = []
+    if bytes.len() > 4194304 { return modes }
+    let nonascii = false
+    let slash = false
+    for k in 0..bytes.len() {
+        if bytes[k] >= 128 { nonascii = true }
+        if bytes[k] == 47 { slash = true }
+    }
+    if nonascii {
+        modes.push(7)
+        if slash { modes.push(9) }
+    }
     modes
 }
 
@@ -5088,9 +5597,11 @@ fn needle_escape_form(bytes: [u8], mode: u64) -> Vec<u8> {
         let inner = needle_escape_form(bytes,
             if mode == 21 || mode == 23 { 7 }
             else if mode == 24 || mode == 25 { 8 }
+            else if mode == 26 || mode == 27 { 9 }
             else { 6 })
         return needle_escape_form(inner,
-            if mode == 20 || mode == 21 || mode == 24 { 1 }
+            if mode == 20 || mode == 21 || mode == 24
+                || mode == 26 { 1 }
             else { 12 })
     }
     let out: Vec<u8> = []
@@ -5098,11 +5609,11 @@ fn needle_escape_form(bytes: [u8], mode: u64) -> Vec<u8> {
     while i < bytes.len() {
         let b = bytes[i]
         i += 1
-        if mode == 6 || mode == 7 || mode == 8 {
+        if mode == 6 || mode == 7 || mode == 8 || mode == 9 {
             // JSON string content
             if b == 34 { out.push(92); out.push(34) }
             else if b == 92 { out.push(92); out.push(92) }
-            else if b == 47 && mode == 8 {
+            else if b == 47 && (mode == 8 || mode == 9) {
                 out.push(92); out.push(47)
             }
             else if b == 8 { out.push(92); out.push(98) }
@@ -5111,7 +5622,7 @@ fn needle_escape_form(bytes: [u8], mode: u64) -> Vec<u8> {
             else if b == 12 { out.push(92); out.push(102) }
             else if b == 13 { out.push(92); out.push(114) }
             else if b < 32 { push_uescape(mut out, b.to_u64()) }
-            else if b >= 128 && mode == 7 {
+            else if b >= 128 && (mode == 7 || mode == 9) {
                 // decode one UTF-8 codepoint; invalid bytes
                 // escape per byte
                 let need: u64 = if b >= 240 { 3 }
@@ -5607,18 +6118,28 @@ fn push_utf8(mut out: Vec<u8>, cp: u64) {
     }
 }
 
-// Decoded JSON string values of a valid JSON document (v13),
-// only the strings that contain a backslash escape: an
-// escape-free string stands verbatim in the raw output with
-// quote boundaries, so the raw search already covers it.
+// Decoded JSON strings of a valid JSON document (v13/v15),
+// returned as (entries, kinds) with kind 1 = object member
+// name, 0 = string value. A value string is returned only
+// when it contains a backslash escape: an escape-free value
+// stands verbatim in the raw output with quote boundaries,
+// so the raw search already covers it. A member name of at
+// least 4 bytes is returned even when escape-free (v15), so
+// a refusal can say hit=member_name for a surname that meets
+// a kept JSON key ({"price":10} against a masked Price);
+// shorter member names cannot match a searchable needle
+// (4-byte floor) and are skipped. In a valid document a
+// string followed by optional whitespace and a colon is a
+// member name; no string value is followed by a colon.
 // Decoding distinguishes escape levels: "\\u201cAnna\\u201d"
 // decodes to curly quotes around Anna (boundary, refuses a
 // short original), "\\u0042Anna" decodes to the longer word
 // BAnna (no boundary, passes), "\\nAnna" is a newline before
 // Anna while "\\\\nAnna" is a literal backslash-n. Lone
 // surrogates decode to U+FFFD. Caller checks json_valid.
-fn json_decoded_strings(b: [u8]) -> Vec<Vec<u8>> {
+fn json_decoded_strings(b: [u8]) -> (Vec<Vec<u8>>, Vec<u64>) {
     let out: Vec<Vec<u8>> = []
+    let kinds: Vec<u64> = []
     let i: u64 = 0
     while i < b.len() {
         if b[i] != 34 { i += 1; continue }
@@ -5673,10 +6194,23 @@ fn json_decoded_strings(b: [u8]) -> Vec<Vec<u8>> {
                 j += 1
             }
         }
-        if has_esc { out.push(cur) }
+        // j is at the closing quote (caller checked valid);
+        // a colon after optional whitespace marks a member
+        // name (see the header comment above)
+        let k = json_ws(b, j + 1)
+        let is_member = k < b.len() && b[k] == 58
+        if is_member {
+            if cur.len() >= 4 {
+                out.push(cur)
+                kinds.push(1)
+            }
+        } else if has_esc {
+            out.push(cur)
+            kinds.push(0)
+        }
         i = j + 1
     }
-    out
+    (out, kinds)
 }
 
 // Decoded JSON strings to search for one kept value (v14).
@@ -5692,18 +6226,22 @@ fn json_decoded_strings(b: [u8]) -> Vec<Vec<u8>> {
 // result; that bound is stated in the README and in the
 // kept_text receipt warning. Member names and string values
 // are both returned (json_decoded_strings scans every
-// string), each as its own entry, so the decoded search
-// cannot match across a JSON value boundary and a scoped
-// leak-ok allowance judges each source independently.
-fn kept_json_strings(typ: str, b: [u8]) -> Vec<Vec<u8>> {
+// string), each as its own entry with its kind (1 member
+// name, 0 value), so the decoded search cannot match across
+// a JSON value boundary and a scoped leak-ok allowance
+// judges each source independently.
+fn kept_json_strings(typ: str, b: [u8])
+        -> (Vec<Vec<u8>>, Vec<u64>) {
     if typ == "json" {
         if json_valid(b) { return json_decoded_strings(b) }
-        return []
+        return ([], [])
     }
-    if !is_text_type(typ) { return [] }
+    if !is_text_type(typ) { return ([], []) }
     let i = json_ws(b, 0)
-    if i >= b.len() || (b[i] != 123 && b[i] != 91) { return [] }
-    if !json_valid(b) { return [] }
+    if i >= b.len() || (b[i] != 123 && b[i] != 91) {
+        return ([], [])
+    }
+    if !json_valid(b) { return ([], []) }
     json_decoded_strings(b)
 }
 
@@ -6134,11 +6672,14 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     ctx.pols[pi].count += 1
     if ctx.pols[pi].action == 0 {
         if !ctx.pols[pi].leak_ok {
-            // v10: a transformed kept literal (mixed escapes,
-            // X'..', 0x..) is decoded with the --values decoder
-            // and searched against the raw originals after the
-            // raw-output search; plain literals already stand
-            // contiguous in the output
+            // v10/v15: a transformed kept literal (mixed
+            // escapes, X'..', 0x..) is decoded with the
+            // --values decoder and searched against the raw
+            // originals plus their ASCII-only JSON forms
+            // (decoded search first, v15); plain literals
+            // already stand contiguous in the output. Decoded
+            // entry tags encode scoped_tag*2+kind, kind 1 =
+            // JSON member name, 0 = value (hit= attribution).
             let vk = if kinds[vt] == T_STRING
                 || kinds[vt] == T_PREFIXED { 0 }
                 else if kinds[vt] == T_NUMBER
@@ -6151,22 +6692,19 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 return (false, starts[vt],
                     "undecodable kept value (closed)")
             }
-            if kstatus == 1 {
-                ctx.kept_decoded.push(kdec.clone())
-                ctx.kept_decoded_tags.push(
-                    if ctx.pols[pi].leak_ok_srcs.len() > 0 {
-                        pi + 1
-                    } else { 0 })
-            }
+            let scoped_tag = if ctx.pols[pi].leak_ok_srcs
+                    .len() > 0 { pi + 1 } else { 0 }
             if vk == 0 && is_text_type(ctx.cols[cidx].typ) {
-                // v13/v14: decode the JSON layer of a kept
+                // v13/v14/v15: decode the JSON layer of a kept
                 // JSON column, and of a kept text value that
-                // is a whole valid JSON object/array; escaped
-                // member names and string values are searched
+                // is a whole valid JSON object/array; member
+                // names and escaped string values are searched
                 // as their decoded values, one entry each
-                // (see kept_json_strings). A plain literal
-                // that cannot start JSON text is not decoded
-                // just to check.
+                // (see kept_json_strings), before the whole
+                // SQL-decoded value below so a member-name hit
+                // is attributed as one. A plain literal that
+                // cannot start JSON text is not decoded just
+                // to check.
                 let fb = plain_literal_first_byte(
                     data[starts[vt]..ends[vt]])
                 if kstatus == 1
@@ -6179,15 +6717,22 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                     data, starts[vt], ends[vt])
                             decj
                         }
-                    let strs = kept_json_strings(
+                    let (strs, skinds) = kept_json_strings(
                         ctx.cols[cidx].typ.clone(), jbytes)
                     for si in 0..strs.len() {
                         ctx.kept_decoded.push(strs[si].clone())
                         ctx.kept_decoded_tags.push(
-                            if ctx.pols[pi].leak_ok_srcs.len()
-                                > 0 { pi + 1 } else { 0 })
+                            scoped_tag * 2 + skinds[si])
                     }
                 }
+            }
+            if kstatus == 1 {
+                // whole SQL-decoded kept value last (kind 0):
+                // nested JSON / JSON-lines / truncated /
+                // log-prefix shapes are caught here by the
+                // ASCII-only JSON needle (v15)
+                ctx.kept_decoded.push(kdec.clone())
+                ctx.kept_decoded_tags.push(scoped_tag * 2)
             }
         }
         if ctx.pols[pi].leak_ok
@@ -6610,6 +7155,20 @@ fn analyze_insert(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // emitted, so body literals cannot leak through it.
 fn emit_skip_line(mut ctx: Ctx, db: str, name: str,
                   reason: str) {
+    // One !skip per object: mysqldump writes a view twice
+    // (stand-in, then final definition) and both must name
+    // it once in the stream. A view and a trigger sharing a
+    // name are different reasons and both emit.
+    let key = hex_of(std.bytes.of_str(
+        map_db_out(ctx, db.clone())))
+    key.push(".")
+    key.push(hex_of(std.bytes.of_str(name.clone())))
+    key.push(".")
+    key.push(reason.clone())
+    for i in 0..ctx.skip_keys.len() {
+        if ctx.skip_keys[i] == key { return }
+    }
+    ctx.skip_keys.push(key)
     let line = "!skip\t"
     line.push(hex_of(std.bytes.of_str(
         map_db_out(ctx, db.clone()))))
@@ -6618,67 +7177,6 @@ fn emit_skip_line(mut ctx: Ctx, db: str, name: str,
     line.push("\t")
     line.push(reason.clone())
     ctx.snap_lines.push(line)
-}
-
-// View name inside a mysqldump /*!50001 VIEW `v` AS ... */
-// fragment. Returns (db_or_empty, name_or_empty).
-fn cond_view_name(data: [u8], s: u64, e: u64) -> (str, str) {
-    let i = s
-    while i + 4 <= e {
-        if upper(data[i]) == 86 && upper(data[i + 1]) == 73
-            && upper(data[i + 2]) == 69
-            && upper(data[i + 3]) == 87
-            && (i == s || !is_word_char(data[i - 1]))
-            && (i + 4 >= e || !is_word_char(data[i + 4])) {
-            let p = i + 4
-            while p < e && is_ws(data[p]) { p += 1 }
-            // one ident, optionally qualified db.name
-            let first = ""
-            let second = ""
-            let part: u64 = 0
-            while part < 2 {
-                let name_b: Vec<u8> = []
-                if p < e && data[p] == 96 {
-                    p += 1
-                    while p < e {
-                        if data[p] == 96 {
-                            if p + 1 < e && data[p + 1] == 96 {
-                                name_b.push(96)
-                                p += 2
-                            } else {
-                                p += 1
-                                break
-                            }
-                        } else {
-                            name_b.push(data[p])
-                            p += 1
-                        }
-                    }
-                } else {
-                    while p < e && (is_word_char(data[p])
-                                    || data[p] == 36) {
-                        name_b.push(data[p])
-                        p += 1
-                    }
-                }
-                let nm = (try std.text.from_utf8(name_b)).ok()
-                    ?? ""
-                if part == 0 { first = nm } else { second = nm }
-                while p < e && is_ws(data[p]) { p += 1 }
-                if part == 0 && p < e && data[p] == 46 {
-                    p += 1
-                    while p < e && is_ws(data[p]) { p += 1 }
-                    part += 1
-                    continue
-                }
-                break
-            }
-            if second != "" { return (first, second) }
-            return ("", first)
-        }
-        i += 1
-    }
-    ("", "")
 }
 
 fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
@@ -6692,50 +7190,87 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     }
     if first >= b { return (true, 0, "") }
     if kinds[first] == T_COND {
+        // Conditional-fragment-only statement. Values/mask
+        // accept only the allowlisted SET / ALTER KEYS forms.
+        // Snapshot additionally accepts the real
+        // mysqldump/mariadb-dump view/trigger shapes by
+        // fragment kind (cond_snapshot_fragment): a DROP or
+        // surrounding SET alone, pending CREATE/ALGORITHM
+        // then DEFINER fragments, then one VIEW or TRIGGER
+        // definition, named once as skipped with nothing of
+        // the definition emitted. A pending fragment with no
+        // object after it, a second object, or any unknown
+        // fragment refuses.
         let pos = first
-        let view_db = ""
-        let view_name = ""
+        let obj_kind: u64 = 0
+        let obj_db = ""
+        let obj_name = ""
+        let pending: u64 = 0
+        let sole = false
         while pos < b {
             if kinds[pos] != T_COND {
                 return (false, starts[pos],
                         "tokens after /*! */ fragment (closed)")
             }
-            if !cond_allowed(data, starts[pos], ends[pos]) {
-                if ctx.snapshot {
-                    // mysqldump view definition fragments
-                    // (CREATE ALGORITHM / DEFINER / VIEW):
-                    // name the view as skipped, emit nothing
-                    // of the definition
-                    let norm = cond_inner_norm(
-                        data, starts[pos], ends[pos])
-                    if norm.starts_with("VIEW")
-                        || norm.starts_with("CREATEALGORITHM")
-                        || norm.starts_with("DEFINER") {
-                        let (vdb, vname) = cond_view_name(
-                            data, starts[pos], ends[pos])
-                        if vname != "" {
-                            view_db = vdb
-                            view_name = vname
-                        }
-                        pos = next_m(kinds, pos + 1, b)
-                        continue
-                    }
+            if cond_allowed(data, starts[pos], ends[pos]) {
+                if pending > 0 || obj_kind > 0 || sole {
+                    return (false, starts[pos],
+                            "conditional view/routine/SET fragment (closed)")
                 }
+                pos = next_m(kinds, pos + 1, b)
+                continue
+            }
+            if !ctx.snapshot {
                 return (false, starts[pos],
                         "conditional view/routine/SET fragment (closed)")
             }
+            let (kind, fdb, fname) = cond_snapshot_fragment(
+                data, starts[pos], ends[pos])
+            if kind == 0 {
+                return (false, starts[pos],
+                        "conditional view/routine/SET fragment (closed)")
+            }
+            if kind == 1 || kind == 2 {
+                if pending > 0 || obj_kind > 0 || sole {
+                    return (false, starts[pos],
+                            "conditional view/routine/SET fragment (closed)")
+                }
+                sole = true
+            } else if kind == 3 || kind == 4 {
+                if obj_kind > 0 || sole
+                    || (pending > 0 && kind <= pending) {
+                    return (false, starts[pos],
+                            "conditional view/routine/SET fragment (closed)")
+                }
+                pending = kind
+            } else {
+                if obj_kind > 0 || sole {
+                    return (false, starts[pos],
+                            "conditional view/routine/SET fragment (closed)")
+                }
+                obj_kind = kind
+                obj_db = fdb
+                obj_name = fname
+                pending = 0
+            }
             pos = next_m(kinds, pos + 1, b)
         }
-        if view_name != "" {
-            let db = view_db
+        if pending > 0 {
+            return (false, starts[first],
+                    "conditional view/routine/SET fragment (closed)")
+        }
+        if obj_kind > 0 {
+            let db = obj_db
             if db == "" {
                 if !ctx.has_db {
                     return (false, starts[first],
-                            "CREATE VIEW with no current database (closed; use USE or --db)")
+                            "view/trigger with no current database (closed; use USE or --db)")
                 }
                 db = ctx.cur_db.clone()
             }
-            emit_skip_line(mut ctx, db, view_name, "view")
+            emit_skip_line(mut ctx, db, obj_name,
+                           if obj_kind == 5 { "view" }
+                           else { "trigger" })
         }
         return (true, 0, "")
     }
@@ -7044,6 +7579,9 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if word_is(data, kinds, starts, ends, first, "SET") {
         let norm = normalised(data, starts[first], ends[b - 1])
         if set_allowed(norm.clone()) { return (true, 0, "") }
+        if ctx.snapshot && snapshot_set_allowed(norm.clone()) {
+            return (true, 0, "")
+        }
         // GTID_PURGED is diagnostic-only: values may pass it, mask
         // refuses (Duet seq 791: mysqldump writes SQL_LOG_BIN
         // only together with GTID_PURGED, and an ordinary user
@@ -7459,7 +7997,9 @@ fn boundary_ok_mem(hay: [u8], start: u64, end: u64) -> bool {
 // the spliced output, skipping matches fully inside a
 // replacement span (own fakes) or a leak-ok kept span, with
 // the short-needle boundary rule. Returns (clean, message);
-// the message names column + count, never the value.
+// the message names column + count + hit kind (v15:
+// hit=member_name only for a decoded JSON member-name entry,
+// hit=value otherwise), never the value.
 fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                      pis0: Vec<u64>, span_starts: Vec<u64>,
                      span_ends: Vec<u64>, span_tags: Vec<u64>,
@@ -7467,12 +8007,17 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         -> (bool, str) {
     // expand each whole original to its canonical escaped
     // forms (v9), deduped per original by lower-case hash.
-    // Decoded mode (v10): haystack is decoded kept values, so
-    // only the raw original is searched -- an escaped-form
-    // needle matching decoded text would false-refuse a kept
-    // literal backslash-n against a newline original -- and
-    // spans are kept-value spans a match must lie inside,
-    // not replacement spans to skip.
+    // Decoded mode (v10/v15): haystack is decoded kept
+    // values, so the raw original plus, for a non-ASCII
+    // original, its ASCII-only JSON form are searched -- any
+    // other escaped-form needle matching decoded text would
+    // false-refuse a kept literal backslash-n against a
+    // newline original, while the ASCII JSON form is exactly
+    // how a JSON writer spells a non-ASCII original inside
+    // nested/truncated/prefixed JSON text -- and spans are
+    // kept-value spans a match must lie inside, not
+    // replacement spans to skip. Decoded span tags encode
+    // scoped_tag*2+kind (kind 1 = member name).
     let needles: Vec<Vec<u8>> = []
     let pis: Vec<u64> = []
     for ni in 0..needles0.len() {
@@ -7487,8 +8032,11 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         seen_hashes.push(lower_hash_of(variants[vi]))
         needles.push(variants[vi].clone())
         pis.push(if ni < pis0.len() { pis0[ni] } else { 0 })
-        let modes = if decoded { [] }
-                    else { needle_form_modes(variants[vi]) }
+        let modes = if decoded {
+                        ascii_json_modes(variants[vi])
+                    } else {
+                        needle_form_modes(variants[vi])
+                    }
         for mi in 0..modes.len() {
             let form = needle_escape_form(variants[vi], modes[mi])
             if form.len() < 4 { continue }
@@ -7523,6 +8071,7 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
         let off: u64 = 0
         let leaks: u64 = 0
         let first_pi: u64 = 0
+        let first_hit: u64 = 0
         while off < out.len() && leaks < 100000 {
             let (found, mend, mnode) = ac_scan_match(
                 mut ac, out[off..out.len()], off)
@@ -7537,6 +8086,7 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
             let tnode = mnode.to_i64()
             let pos_leak = false
             let pos_pi: u64 = 0
+            let pos_hit: u64 = 0
             while tnode >= 0 {
                 let tn = tnode.to_u64()
                 tnode = ac.out_link[tn]
@@ -7558,15 +8108,19 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                     }
                     if span_starts[si] > mend { break }
                 }
-                // span tag 0 = replacement / bare leak-ok
-                // (raw: suppress all) or plain kept value
-                // (decoded: counts); tag kept_pi+1 = scoped
+                // raw span tag 0 = replacement / bare leak-ok
+                // (suppress all), tag kept_pi+1 = scoped
                 // leak-ok kept value, suppressing only its
                 // named sources and never a multi-source
-                // original (v11)
-                let scoped_ok = in_span && span_tag > 0
+                // original (v11). Decoded tags encode
+                // scoped_tag*2+kind (v15): scoped_tag 0 is a
+                // plain kept value (counts), kind 1 is a JSON
+                // member-name entry.
+                let eff_tag = if decoded { span_tag / 2 }
+                              else { span_tag }
+                let scoped_ok = in_span && eff_tag > 0
                     && !mmulti
-                    && leak_ok_allows(pols, span_tag - 1, mpi)
+                    && leak_ok_allows(pols, eff_tag - 1, mpi)
                 if decoded && !in_span { continue }
                 if decoded && scoped_ok { continue }
                 if !decoded && in_span
@@ -7575,11 +8129,19 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                     && !boundary_ok_mem(out, mstart, mend) {
                     continue
                 }
-                if !pos_leak { pos_pi = mpi }
+                if !pos_leak {
+                    pos_pi = mpi
+                    pos_hit = if decoded && in_span {
+                        span_tag % 2
+                    } else { 0 }
+                }
                 pos_leak = true
             }
             if pos_leak {
-                if leaks == 0 { first_pi = pos_pi }
+                if leaks == 0 {
+                    first_pi = pos_pi
+                    first_hit = pos_hit
+                }
                 leaks += 1
             }
         }
@@ -7600,6 +8162,9 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
                 msg.push(" source_action=")
                 msg.push(action_name(pols[first_pi].action))
             }
+            msg.push(if first_hit == 1 {
+                " hit=member_name"
+            } else { " hit=value" })
             msg.push(" (closed; mask/null that kept column too, or scope the allowance with keep leak-ok=")
             if first_pi < pols.len() {
                 msg.push(col_label(pols[first_pi].db.clone(),
@@ -7641,7 +8206,7 @@ fn policy_summary(ctx: Ctx) -> str {
         summary.push(" not production-safe)\n")
         summary.push("leak_search short4-7=word-boundary")
         summary.push(" long8+=substring spans=replacement+leak-ok")
-        summary.push(" decoded-kept=transformed-values raw-needles")
+        summary.push(" decoded-kept=transformed-values+member-names raw+ascii-json-needles")
         summary.push(" bloom<=16MiB/filter")
         summary.push(" sources=mask+marker+null+fixed")
         summary.push(" too_short_not_searched=counted per column\n")
@@ -7759,7 +8324,11 @@ fn policy_summary(ctx: Ctx) -> str {
             summary.push(" value is a valid JSON object/array")
             summary.push(" or the column is a known JSON")
             summary.push(" column, otherwise raw/canonical")
-            summary.push(" search only)\n")
+            summary.push(" search only, except a non-ASCII")
+            summary.push(" original's ASCII-only JSON-escaped")
+            summary.push(" form, which is searched in the")
+            summary.push(" SQL-decoded kept value however the")
+            summary.push(" surrounding JSON text is shaped)\n")
         }
     }
     for di in 0..ctx.dom_names.len() {
@@ -7817,7 +8386,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         needles: [], needle_pis: [], kept_decoded: [],
         kept_decoded_tags: [],
         key: key.clone(),
-        snapshot: false, snap_lines: [], fk_grp: [],
+        snapshot: false, snap_lines: [], fk_grp: [], skip_keys: [],
         db_map_old: db_map_old, db_map_new: db_map_new
     }
     let (oka, posa, erra) = analyze(data, kinds, starts, ends, mut ctx)
@@ -7872,18 +8441,11 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         cursor = ctx.repl_ends[ri]
     }
     for k in cursor..data.len() { out.push(data[k]) }
-    // final whole-file leak search, case-insensitive (Duet 708;
-    // v7 span/boundary/attribution rules in leak_check_memory):
-    // a masked original surviving in a comment, a kept column or
-    // anywhere else refuses the whole run
-    let (clean, leak_msg) = leak_check_memory(
-        out, ctx.needles, ctx.needle_pis, out_span_starts,
-        out_span_ends, out_span_tags, ctx.pols, false)
-    if !clean {
-        return (false, 0, leak_msg, stats, [], "")
-    }
-    // v10 decoded kept-value search: transformed kept literals
-    // concatenated with a 0 separator, one span per value
+    // v10/v15 decoded kept-value search first, so a hit in a
+    // decoded JSON member name is attributed hit=member_name
+    // rather than as a raw-output value hit: transformed kept
+    // literals and JSON strings concatenated with a 0
+    // separator, one span per entry
     if ctx.kept_decoded.len() > 0 {
         let hay: Vec<u8> = []
         let kstarts: Vec<u64> = []
@@ -7902,6 +8464,17 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         if !clean2 {
             return (false, 0, leak_msg2, stats, [], "")
         }
+    }
+    // final whole-file leak search, case-insensitive (Duet 708;
+    // v7 span/boundary/attribution rules in leak_check_memory):
+    // a masked original surviving in a comment, a kept column or
+    // anywhere else refuses the whole run (hit=value: only a
+    // decoded member-name entry reports hit=member_name)
+    let (clean, leak_msg) = leak_check_memory(
+        out, ctx.needles, ctx.needle_pis, out_span_starts,
+        out_span_ends, out_span_tags, ctx.pols, false)
+    if !clean {
+        return (false, 0, leak_msg, stats, [], "")
     }
     let summary = policy_summary(ctx)
     (true, 0, "", stats, out, summary)
@@ -8611,20 +9184,25 @@ fn span_file_contains(path: str, count: u64, pos: u64, len: u64)
 // scoped-allowed matches inside one; a plain kept value
 // (tag 0) counts.
 fn span_suppresses(pipe: Pipe, pos: u64, len: u64, pi: u64,
-                   multi: bool) -> bool needs { std.sys.Fs } {
+                   multi: bool) -> (bool, u64)
+        needs { std.sys.Fs } {
+    // returns (suppressed, hit_kind): hit_kind 1 only for a
+    // match inside a decoded JSON member-name entry (v15)
     if pipe.scan_decoded {
         let (inside, tag) = span_file_contains(
             pipe.kept_span_w.path.clone(), pipe.kept_values,
             pos, len)
-        if !inside { return true }
-        tag > 0 && !multi
-            && pipe_leak_ok_allows(pipe, tag - 1, pi)
+        if !inside { return (true, 0) }
+        let eff_tag = tag / 2
+        (eff_tag > 0 && !multi
+            && pipe_leak_ok_allows(pipe, eff_tag - 1, pi),
+         tag % 2)
     } else {
         let (inside, tag) = span_file_contains(
             pipe.span_w.path.clone(), pipe.span_count, pos, len)
-        if !inside { return false }
-        tag == 0 || (!multi
-            && pipe_leak_ok_allows(pipe, tag - 1, pi))
+        if !inside { return (false, 0) }
+        (tag == 0 || (!multi
+            && pipe_leak_ok_allows(pipe, tag - 1, pi)), 0)
     }
 }
 
@@ -8833,11 +9411,14 @@ struct Pipe {
     has_scoped: bool,
     leak_span_skips: u64, debug_rss: bool,
     needle_w: Spill, short_w: Spill, pseudo_w: Spill,
-    // v10 decoded kept-value search: decoded transformed kept
-    // values spill to kept_w (0 separator per value, span
-    // record per value in kept_span_w); raw originals stage
-    // as a second needle set (raw_*) only when kept_values > 0;
-    // scan_decoded flips span logic to require-inside-kept
+    // v10/v15 decoded kept-value search: decoded transformed
+    // kept values and JSON member-name/escaped-string entries
+    // spill to kept_w (0 separator per entry, span record per
+    // entry in kept_span_w, tag scoped_tag*2+kind with kind 1
+    // = member name); raw originals plus their ASCII-only
+    // JSON forms stage as a second needle set (raw_*) only
+    // when kept_values > 0; scan_decoded flips span logic to
+    // require-inside-kept
     kept_w: Spill, kept_span_w: Spill,
     kept_values: u64, kept_bytes: u64,
     raw_mem: Vec<Vec<u8>>, raw_mem_pis: Vec<u64>,
@@ -8867,10 +9448,13 @@ fn pipe_fail(mut pipe: Pipe, pos: u64, msg: str) -> bool {
     false
 }
 
-// Leak refusal: source column + match count, never the value
-// (Duet seq 803). count is non-overlapping matches found in
-// the scanned length class, capped at 100000.
-fn leak_fail(mut pipe: Pipe, pi: u64, count: u64) -> bool {
+// Leak refusal: source column + match count + hit kind
+// (v15: hit=member_name only for a decoded JSON member-name
+// entry, hit=value otherwise), never the value. count is
+// non-overlapping matches found in the scanned length
+// class, capped at 100000.
+fn leak_fail(mut pipe: Pipe, pi: u64, count: u64,
+             hit_kind: u64) -> bool {
     let msg = if pipe.scan_decoded {
         "masked original still present in decoded kept value: column "
     } else {
@@ -8885,6 +9469,9 @@ fn leak_fail(mut pipe: Pipe, pi: u64, count: u64) -> bool {
         msg.push(" source_action=")
         msg.push(action_name(pipe.pol_actions[pi]))
     }
+    msg.push(if hit_kind == 1 {
+        " hit=member_name"
+    } else { " hit=value" })
     msg.push(" (closed; mask/null that kept column too, or scope the allowance with keep leak-ok=")
     if pi < pipe.pol_labels.len() {
         msg.push(pipe.pol_labels[pi].clone())
@@ -9177,14 +9764,27 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
     if !stage_one_needle(mut pipe, orig, pi, false) {
         return false
     }
-    // v10: the raw form also stages in the raw-only set the
-    // decoded kept-value search uses -- but only when a
-    // transformed kept value was actually spilled, so plain
-    // dumps pay nothing for the second set. Escaped forms
-    // below stage only in the raw-output set.
-    if pipe.kept_values > 0
-        && !stage_one_needle(mut pipe, orig, pi, true) {
-        return false
+    // v10/v15: the raw form also stages in the raw-only set
+    // the decoded kept-value search uses -- but only when a
+    // decoded kept entry was actually spilled, so plain dumps
+    // pay nothing for the second set. A non-ASCII original's
+    // ASCII-only JSON form (and its \/ variant) stages there
+    // too, searched in the SQL-decoded kept value and in each
+    // JSON-decoded string; other escaped forms below stage
+    // only in the raw-output set.
+    if pipe.kept_values > 0 {
+        if !stage_one_needle(mut pipe, orig, pi, true) {
+            return false
+        }
+        let amodes = ascii_json_modes(orig)
+        for mi in 0..amodes.len() {
+            let form = needle_escape_form(orig, amodes[mi])
+            if form.len() >= 4
+                && !stage_one_needle(mut pipe, form, pi,
+                                     true) {
+                return false
+            }
+        }
     }
     let modes = needle_form_modes(orig)
     if modes.len() == 0 {
@@ -9697,7 +10297,7 @@ fn boundary_ok_file(fd: std.os.Fd, start: u64, end: u64,
 // long >=8 together). Matches fully inside a replacement
 // span (own fakes) or a leak-ok kept span are skipped; short
 // matches need a word boundary. True = clean; false = leak
-// (attributed by column + count) or error (pipe.err set).
+// (attributed by column + count + hit kind) or error.
 fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                   path: str, mut pipe: Pipe) -> bool
         needs { std.sys.Fs } {
@@ -9747,6 +10347,7 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
         let file_pos: u64 = 0
         let leaks: u64 = 0
         let first_pi: u64 = 0
+        let first_hit: u64 = 0
         let scan_err = false
         while !scan_err && leaks < 100000 {
             let n = try { std.sys.Fs.read_at(fd, file_pos,
@@ -9806,6 +10407,7 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                 let tnode = match_node.to_i64()
                 let pos_leak = false
                 let pos_pi: u64 = 0
+                let pos_hit: u64 = 0
                 let pos_skip = false
                 while tnode >= 0 {
                     let tn = tnode.to_u64()
@@ -9817,10 +10419,14 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                     let in_span = has_cur
                         && match_start >= cur_start
                         && match_end <= cur_end
-                    let scoped_ok = in_span && cur_tag > 0
+                    // decoded tags encode scoped_tag*2+kind
+                    let eff_tag = if pipe.scan_decoded {
+                        cur_tag / 2
+                    } else { cur_tag }
+                    let scoped_ok = in_span && eff_tag > 0
                         && !ac.term_multi[tn]
                         && pipe_leak_ok_allows(
-                            pipe, cur_tag - 1, match_pi)
+                            pipe, eff_tag - 1, match_pi)
                     if pipe.scan_decoded && !in_span {
                         // crossing the separator between two
                         // kept values: not a leak
@@ -9839,11 +10445,19 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                             file_len) {
                         continue
                     }
-                    if !pos_leak { pos_pi = match_pi }
+                    if !pos_leak {
+                        pos_pi = match_pi
+                        pos_hit = if pipe.scan_decoded
+                            && in_span { cur_tag % 2 }
+                            else { 0 }
+                    }
                     pos_leak = true
                 }
                 if pos_leak {
-                    if leaks == 0 { first_pi = pos_pi }
+                    if leaks == 0 {
+                        first_pi = pos_pi
+                        first_hit = pos_hit
+                    }
                     leaks += 1
                 } else if pos_skip {
                     pipe.leak_span_skips += 1
@@ -9858,7 +10472,8 @@ fn ac_scan_output(needles: Vec<Vec<u8>>, pis: Vec<u64>,
                              "cannot read output temp (closed)")
         }
         if leaks > 0 {
-            return leak_fail(mut pipe, first_pi, leaks)
+            return leak_fail(mut pipe, first_pi, leaks,
+                             first_hit)
         }
     }
     true
@@ -10118,6 +10733,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
     let (_okout, out_len) = file_size(out_path.clone())
     let leaks: u64 = 0
     let first_pi: u64 = 0
+    let first_hit: u64 = 0
     let span_path = if pipe.scan_decoded {
         pipe.kept_span_w.path.clone()
     } else { pipe.span_w.path.clone() }
@@ -10306,10 +10922,13 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         let mpi = short_pis[idx_opt]
                         let in_span = has_cur && pos_c >= cur_start
                             && pos_c + mlen <= cur_end
-                        let scoped_ok = in_span && cur_tag > 0
+                        let eff_tag = if pipe.scan_decoded {
+                            cur_tag / 2
+                        } else { cur_tag }
+                        let scoped_ok = in_span && eff_tag > 0
                             && !short_multi[idx_opt]
                             && pipe_leak_ok_allows(
-                                pipe, cur_tag - 1, mpi)
+                                pipe, eff_tag - 1, mpi)
                         if pipe.scan_decoded && !in_span {
                             // spans two kept values: not a leak
                         } else if pipe.scan_decoded && scoped_ok {
@@ -10320,7 +10939,13 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         } else if boundary_ok_file(
                                 out_fd, pos_c, pos_c + mlen,
                                 out_len) {
-                            if leaks == 0 { first_pi = mpi }
+                            if leaks == 0 {
+                                first_pi = mpi
+                                first_hit = if pipe
+                                    .scan_decoded && in_span {
+                                    cur_tag % 2
+                                } else { 0 }
+                            }
                             leaks += 1
                         }
                     }
@@ -10384,8 +11009,11 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                     }
                     let in_span = has_cur && pos_c >= cur_start
                         && pos_c + recs[j].olen <= cur_end
-                    let scoped_ok = in_span && cur_tag > 0
-                        && pipe_leak_ok_allows(pipe, cur_tag - 1,
+                    let eff_tag = if pipe.scan_decoded {
+                        cur_tag / 2
+                    } else { cur_tag }
+                    let scoped_ok = in_span && eff_tag > 0
+                        && pipe_leak_ok_allows(pipe, eff_tag - 1,
                                                recs[j].pi)
                     if pipe.scan_decoded && !in_span {
                         // spans two kept values: not a leak
@@ -10399,7 +11027,12 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
                         || boundary_ok_file(out_fd, pos_c,
                                             pos_c + recs[j].olen,
                                             out_len) {
-                        if leaks == 0 { first_pi = recs[j].pi }
+                        if leaks == 0 {
+                            first_pi = recs[j].pi
+                            first_hit = if pipe.scan_decoded
+                                && in_span { cur_tag % 2 }
+                                else { 0 }
+                        }
                         leaks += 1
                     }
                 }
@@ -10414,7 +11047,7 @@ fn leak_bloom_file(mut pipe: Pipe, needle_path: str,
     close_quiet_fd(move span_fd)
     close_quiet_fd(move out_fd)
     if leaks > 0 {
-        return leak_fail(mut pipe, first_pi, leaks)
+        return leak_fail(mut pipe, first_pi, leaks, first_hit)
     }
     true
 }
@@ -10525,6 +11158,7 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
     let (_okout, out_len) = file_size(out_path.clone())
     let leaks: u64 = 0
     let first_pi: u64 = 0
+    let first_hit: u64 = 0
     let buf = std.bytes.Bytes.new()
     let file_pos: u64 = 0
     let window: u64 = 0
@@ -10568,15 +11202,18 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
                         && output_matches_hash(
                             out_fd, pos_c, huge[j].olen,
                             huge[j].hash.clone()) {
-                        if span_suppresses(pipe, pos_c,
+                        let (suppressed, hit_kind) =
+                            span_suppresses(pipe, pos_c,
                                          huge[j].olen,
-                                         huge[j].pi, false) {
+                                         huge[j].pi, false)
+                        if suppressed {
                             if !pipe.scan_decoded {
                                 pipe.leak_span_skips += 1
                             }
                         } else {
                             if leaks == 0 {
                                 first_pi = huge[j].pi
+                                first_hit = hit_kind
                             }
                             leaks += 1
                         }
@@ -10736,19 +11373,28 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
             let cand_matched = false
             let cand_leak = false
             let cand_pi: u64 = 0
+            let cand_hit: u64 = 0
             for gj in 0..groups[idx_opt].len() {
                 let rec = recs[groups[idx_opt][gj]]
                 if output_matches(out_fd, pos_c, rec.orig.clone()) {
                     cand_matched = true
-                    if !span_suppresses(pipe, pos_c, mlen,
-                                        rec.pi, false) {
-                        if !cand_leak { cand_pi = rec.pi }
+                    let (suppressed, hit_kind) =
+                        span_suppresses(pipe, pos_c, mlen,
+                                        rec.pi, false)
+                    if !suppressed {
+                        if !cand_leak {
+                            cand_pi = rec.pi
+                            cand_hit = hit_kind
+                        }
                         cand_leak = true
                     }
                 }
             }
             if cand_leak {
-                if leaks == 0 { first_pi = cand_pi }
+                if leaks == 0 {
+                    first_pi = cand_pi
+                    first_hit = cand_hit
+                }
                 leaks += 1
             } else if cand_matched && !pipe.scan_decoded {
                 pipe.leak_span_skips += 1
@@ -10760,7 +11406,7 @@ fn leak_long_needles(mut pipe: Pipe, needle_path: str,
     }
     close_quiet_fd(move out_fd)
     if leaks > 0 {
-        return leak_fail(mut pipe, first_pi, leaks)
+        return leak_fail(mut pipe, first_pi, leaks, first_hit)
     }
     true
 }
@@ -10825,7 +11471,35 @@ fn stage2_mask(mut pipe: Pipe, mut ctx: Ctx, out_temp_path: str,
         return false
     }
     debug_rss(pipe, "collision_done")
-    // whole-output leak search (raw + canonical escaped forms)
+    // v10/v15 decoded kept-value search first, so a hit in a
+    // decoded JSON member name is attributed hit=member_name
+    // rather than as a raw-output value hit: same machinery
+    // over the decoded haystack file, raw + ASCII-only JSON
+    // needles, span logic inverted (match must lie inside one
+    // kept entry). Only runs when a decoded entry was spilled.
+    if pipe.kept_values > 0 {
+        pipe.scan_decoded = true
+        let kept_path = pipe.kept_w.path.clone()
+        let ok_dec = true
+        if !pipe.raw_spilled {
+            ok_dec = ac_scan_output(pipe.raw_mem,
+                                    pipe.raw_mem_pis,
+                                    kept_path, mut pipe)
+        } else {
+            ok_dec = leak_long_needles(
+                mut pipe, pipe.raw_w.path.clone(),
+                kept_path.clone())
+                && leak_short_batches(
+                    mut pipe, kept_path,
+                    pipe.raw_short_w.path.clone())
+        }
+        pipe.scan_decoded = false
+        debug_rss(pipe, "decoded_leak_done")
+        if !ok_dec { return false }
+    }
+    // whole-output leak search (raw + canonical escaped
+    // forms; hit=value, only a decoded member-name entry
+    // reports hit=member_name)
     if !pipe.needle_spilled {
         if !ac_scan_output(pipe.needle_mem,
                            pipe.needle_mem_pis,
@@ -10844,31 +11518,7 @@ fn stage2_mask(mut pipe: Pipe, mut ctx: Ctx, out_temp_path: str,
         }
     }
     debug_rss(pipe, "leak_done")
-    // v10 decoded kept-value search: same machinery over the
-    // decoded haystack file, raw needles only, span logic
-    // inverted (match must lie inside one kept value). Only
-    // runs when a transformed kept value was spilled.
-    if pipe.kept_values == 0 { return true }
-    pipe.scan_decoded = true
-    let kept_path = pipe.kept_w.path.clone()
-    if !pipe.raw_spilled {
-        let ok_dec = ac_scan_output(pipe.raw_mem,
-                                    pipe.raw_mem_pis,
-                                    kept_path, mut pipe)
-        pipe.scan_decoded = false
-        debug_rss(pipe, "decoded_leak_done")
-        return ok_dec
-    }
-    if !leak_long_needles(mut pipe, pipe.raw_w.path.clone(),
-                          kept_path.clone()) {
-        pipe.scan_decoded = false
-        return false
-    }
-    let ok_dec_short = leak_short_batches(
-        mut pipe, kept_path, pipe.raw_short_w.path.clone())
-    pipe.scan_decoded = false
-    debug_rss(pipe, "decoded_leak_done")
-    ok_dec_short
+    true
 }
 
 // ---- streaming value handling ----
@@ -11114,13 +11764,15 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
         // kept value records its span so needle matches inside
         // it are suppressed by name (v7).
         if plan.action == 0 && !plan.leak_ok && vkind != 2 {
-            // v10: decode a transformed kept literal (mixed
-            // escapes, X'..'/B'..', unsigned 0x../0b..) with
-            // the --values decoder and spill the decoded bytes
-            // for the stage-2 raw-needle search; plain literals
-            // already stand contiguous in the raw output.
-            // One value at a time (token-capped), spill is
-            // disk-budget counted via pipe_spill_live.
+            // v10/v15: decode a transformed kept literal
+            // (mixed escapes, X'..'/B'..', unsigned 0x../0b..)
+            // with the --values decoder and spill the decoded
+            // bytes for the stage-2 decoded search (raw +
+            // ASCII-only JSON needles); plain literals already
+            // stand contiguous in the raw output. One value at
+            // a time (token-capped), spill is disk-budget
+            // counted via pipe_spill_live. Entry tags encode
+            // scoped_tag*2+kind, kind 1 = JSON member name.
             let (kstatus, kdec) = kept_decoded_value(vbytes,
                                                      vkind)
             if kstatus == 2 {
@@ -11128,13 +11780,15 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                     "undecodable kept value (closed)")
             }
             let kept_vals: Vec<Vec<u8>> = []
-            if kstatus == 1 { kept_vals.push(kdec.clone()) }
+            let kept_kinds: Vec<u64> = []
             if vkind == 0 && is_text_type(plan.typ) {
-                // v13/v14: decode the JSON layer of a kept
+                // v13/v14/v15: decode the JSON layer of a kept
                 // JSON column, and of a kept text value that
-                // is a whole valid JSON object/array (escaped
-                // member names and string values, one entry
-                // each; see kept_json_strings)
+                // is a whole valid JSON object/array (member
+                // names and escaped string values, one entry
+                // each, before the whole SQL-decoded value so
+                // a member-name hit is attributed as one; see
+                // kept_json_strings)
                 let fb = plain_literal_first_byte(vbytes)
                 if kstatus == 1 || plan.typ == "json"
                     || fb == 123 || fb == 91 {
@@ -11145,12 +11799,21 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                                     vbytes, 0, vbytes.len())
                             decj
                         }
-                    let strs = kept_json_strings(
+                    let (strs, skinds) = kept_json_strings(
                         plan.typ.clone(), jbytes)
                     for si in 0..strs.len() {
                         kept_vals.push(strs[si].clone())
+                        kept_kinds.push(skinds[si])
                     }
                 }
+            }
+            if kstatus == 1 {
+                // whole SQL-decoded kept value last (kind 0):
+                // nested JSON / JSON-lines / truncated /
+                // log-prefix shapes are caught here by the
+                // ASCII-only JSON needle (v15)
+                kept_vals.push(kdec.clone())
+                kept_kinds.push(0)
             }
             for kvi in 0..kept_vals.len() {
                 let rec: Vec<u8> = []
@@ -11158,8 +11821,8 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                            + pipe.kept_values)
                 push_u64le(mut rec, kept_vals[kvi].len())
                 push_u64le(mut rec,
-                           if plan.leak_scoped { pi + 1 }
-                           else { 0 })
+                           (if plan.leak_scoped { pi + 1 }
+                            else { 0 }) * 2 + kept_kinds[kvi])
                 spill_write(mut pipe.kept_span_w, rec)
                 spill_write(mut pipe.kept_w, kept_vals[kvi])
                 let sep: [u8; 1] = [0]
@@ -12766,6 +13429,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         kept_decoded_tags: [],
         key: key.clone(),
         snapshot: snapshot, snap_lines: [], fk_grp: [],
+        skip_keys: [],
         db_map_old: db_map_old, db_map_new: db_map_new
     }
     let reader = reader_new()
@@ -12988,7 +13652,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
                 std.text.push_u64(mut kmsg, pipe.kept_values)
                 kmsg.push(" decoded_kept_bytes=")
                 std.text.push_u64(mut kmsg, pipe.kept_bytes)
-                kmsg.push(" (transformed kept literals decoded and searched against raw originals; plain kept literals are covered by the raw-output search)")
+                kmsg.push(" (transformed kept literals and JSON member-name/escaped-string entries decoded and searched against raw originals plus ASCII-only JSON forms of non-ASCII originals; plain kept literals are covered by the raw-output search)")
                 std.sys.Stdio.eprintln(kmsg)
             }
             if mode == 4 {
@@ -13055,7 +13719,7 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("policy: keep [leak-ok | leak-ok=`db`.`table`.`column` ...] | mask [link=DOMAIN] [len=15..31] [exact] [check-ok] [keep-meta] | marker | null | fixed:VALUE")
     std.sys.Stdio.eprintln("null/fixed:VALUE are the date/number dispositions (type + NOT NULL checked; NULL stays NULL under fixed)")
     std.sys.Stdio.eprintln("fixed:/marker on a PRIMARY/UNIQUE key column refuse (one constant cannot load past row 2); null on a unique nullable column is fine, FK child null removes the relationship")
-    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, JSON text in a kept text column is decoded only as a whole valid JSON object/array (member names and string values; malformed JSON and bare \\u escapes in text stay raw/canonical only), non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
+    std.sys.Stdio.eprintln("leak search limits: only whole values are searched (raw output in raw + canonical escaped forms, plus transformed kept INSERT values -- mixed escapes, X'..'/B'..', 0x../0b.. -- decoded and searched against the raw originals and the ASCII-only JSON-escaped form of a non-ASCII original, so a JSON-escaped copy in nested JSON, JSON-lines, truncated JSON or a log prefix refuses; refusals say hit=member_name for a decoded JSON member name, hit=value otherwise, never the text), 1-3 chars are not searched (counted too_short_not_searched), 4-7 chars inside a longer word (rose1985) are not caught, comment/DDL/header copies are searched raw/canonical only (not decoded), percent/HTML encodings are not decoded, JSON text in a kept text column is decoded only as a whole valid JSON object/array (member names and string values; malformed JSON and bare \\u escapes in text stay raw/canonical only apart from that ASCII-only JSON form), non-ASCII case is not folded, -- Host:/Database: header lines are copied as they are; it is not an anonymity proof")
     std.sys.Stdio.eprintln("first names that are also words (mark, rose, grace) refuse on kept free text (please mark as paid); bare leak-ok switches the search off for that whole kept column, leak-ok=`db`.`table`.`column` scopes it to that one source column -- masking/nulling the free text is safer")
     std.sys.Stdio.eprintln("originals of mask/marker/null/fixed columns are all leak-searched in kept text (a nulled phone still standing in a note refuses)")
     std.sys.Stdio.eprintln("crypto: HMAC-SHA256 via Blood std.crypto, unaudited upstream -- experimental, not production-safe; fakes are pseudonyms, not anonymity")

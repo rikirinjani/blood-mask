@@ -1,0 +1,2 @@
+`synthetic`.`t`.`name` mask link=name
+`synthetic`.`t`.`doc` keep leak-ok=`synthetic`.`t`.`name`

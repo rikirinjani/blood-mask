@@ -106,8 +106,10 @@ python3 gate11.py                     # plain IN OUT refuses/--copy, kept-text r
 python3 gate12.py                     # scoped suffix bypass, disk estimate/Bloom second filter, NOTE_VERBOSITY, leak copies
 python3 gate13.py                     # disk double-count 1.1-1.4M rows, trailing-space trimmed all actions, kept-JSON decoded strings, uncapped estimate
 python3 gate14.py                     # JSON member names, kept TEXT JSON object/array decoding, scoped independence, Bloom cap
+python3 gate15.py                     # ASCII-only JSON needle (nested/JSON-lines/truncated/log-prefix), hit=member_name|value, snapshot view/trigger surrounding lines
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
+python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
 BLOOD_MASK_DEBUG_RSS=1 ./mask ...     # phase VmHWM to stderr
 ./mask --database synthetic --mask POLICY IN.sql OUT.sql  # dump without USE
 ./mask --key-file KEYFILE --mask POLICY IN.sql OUT.sql    # 0600/0400 key file
@@ -216,8 +218,34 @@ dump. A plain or mysqldump conditional-comment
 `!skip<TAB>db_hex<TAB>name_hex<TAB>view|trigger` line and
 nothing of the definition/body; `DROP VIEW`/`DROP TRIGGER`
 emit nothing (the final CREATE, if any, carries the skip).
-Delta counts the good tables and reports the item with
-`complete=false`. A table whose table/column charset or
+The real mysqldump/mariadb-dump surroundings are accepted
+in snapshot mode by exact shape: the conditional
+`/*!50001 DROP VIEW IF EXISTS ...*/`, the multi-line
+stand-in `CREATE VIEW ... AS SELECT 1 AS ...`, the saved/
+restore `SET @saved_cs_results` / `@saved_col_connection`
+(and `@saved_cs_client`) lines with their
+`character_set_results` / `collation_connection` /
+`character_set_client` assignments on a snapshot charset,
+the final `CREATE ALGORITHM=...` / `DEFINER=... SQL
+SECURITY ...` / `VIEW ... AS select ...` fragments, and
+for a trigger the same `/*!50003 SET ... */` lines plus
+`SET @saved_sql_mode = @@sql_mode`, the trigger's own
+`SET sql_mode = '<mode list>'` and its restore, and the
+split `/*!50003 CREATE*/ /*!50017 DEFINER=...*/
+ /*!50003 TRIGGER ... BEFORE|AFTER INSERT|UPDATE|DELETE
+ON ... FOR EACH ROW ... */;;` fragments inside
+`DELIMITER ;;`. A view written twice (stand-in, then final
+definition) is named once -- one `!skip` per
+database/name/reason -- and no view or trigger body text
+appears anywhere in the stream. Those SET lines are not
+modelled as session state (nothing is loaded): later rows
+are read exactly as before them, so a following `'a\\b'`
+value still reads as `a\b`; a `sql_mode` naming
+`NO_BACKSLASH_ESCAPES` or `ANSI_QUOTES` still refuses, as
+does any other conditional fragment, a lone
+`CREATE`/`DEFINER` fragment with no view/trigger after it,
+and any other SET assignment. Delta counts the good
+tables and reports the item with `complete=false`. A table whose table/column charset or
 collation is utf8mb3 or latin1 (including inherited database
 defaults) is emitted normally plus the `unsupported_charset`
 extras token, and Delta skips that table by name; its rows
@@ -428,8 +456,17 @@ escaped backtick):
   case-insensitive (ASCII only) whole-file leak search looks
   for every distinct masked/marker/nulled/fixed original
   outside replacement spans and refuses, writing nothing, on
-  a hit; the refusal names the source column, match count and
-  `source_action=` (mask/marker/null/fixed), never the value.
+  a hit; the refusal names the source column, match count,
+  `source_action=` (mask/marker/null/fixed) and
+  `hit=member_name` or `hit=value`, never the value itself.
+  `hit=member_name` means the match was in a decoded object
+  member name of a valid JSON document (a masked surname
+  `Price` meeting a kept `{"price":10}` key, so the shape of
+  the data is visible before choosing a scoped allowance);
+  every other hit -- a JSON string value
+  (`{"buyer":"Price"}`), plain kept text, a comment/DDL copy,
+  or a key inside malformed/nested JSON text that was not
+  decoded as a document -- says `hit=value`.
   Null/fixed/marker originals are searched on purpose: a
   nulled birth date or a fixed phone number still standing in
   a kept note is a leak, and common values are handled with
@@ -445,7 +482,9 @@ escaped backtick):
   refuses a masked `Bob Example ` under `0900_ai_ci`, `_bin`,
   `exact` and `marker` alike; the fake is unchanged; the
   JSON `\/` form is always staged when the original contains
-  a slash). A binary column nulled from an unsigned
+  a slash, and a non-ASCII original containing a slash also
+  stages the combined ensure-ascii + `\/` form). A binary
+  column nulled from an unsigned
   `0x..`/`0b..` literal is searched by its decoded bytes as
   well as the hex text, trimmed included. Kept INSERT
   values are also searched
@@ -453,13 +492,29 @@ escaped backtick):
   `X'..'`/`B'..'`, unsigned `0x..`/`0b..`, escaped
   `_binary'...'`) is decoded with the `--values` decoder and
   the decoded kept value is searched against the raw
-  originals only, so a mixed-escape or hex kept note spelling
-  an original refuses, while a decoded literal backslash-n
-  does not false-match a newline original; a match must lie
-  inside one kept value. Escaped JSON strings are also
-  decoded and searched as their decoded values -- object
-  member names as well as string values, duplicate member
-  names and nested numeric/string arrays included, each
+  originals plus, for a non-ASCII original, its ASCII-only
+  JSON form (ensure-ascii `\uXXXX`, surrogate pairs above
+  U+FFFF, hex digits compared without case, plus the `\/`
+  variant when the original contains a slash; a pure-ASCII
+  original stages nothing extra), so a mixed-escape or hex
+  kept note spelling an original refuses, while a decoded
+  literal backslash-n does not false-match a newline
+  original; a match must lie inside one kept value. That
+  ASCII-only needle is searched in the SQL-decoded kept
+  value and in every JSON-decoded string, so a JSON-escaped
+  non-ASCII copy refuses however the surrounding text is
+  shaped -- JSON inside JSON
+  (`{"payload":"{\"t\":\"Jos\\u00e9 Example\"}"}`), one
+  JSON document per line, JSON truncated by the column
+  length, or a log prefix (`ERROR {"t":"Jos\u00e9 Example"}`)
+  -- with no JSON parser having to succeed on the whole
+  value; the same four shapes with a different name
+  (`José Other` against a masked `José Example`) pass. JSON
+  strings are also decoded and searched as their decoded
+  values -- object member names (at least 4 bytes, even when
+  escape-free, which is what makes `hit=member_name`
+  possible) as well as escaped string values, duplicate
+  member names and nested numeric/string arrays included, each
   decoded string searched separately so a match cannot
   cross a JSON value boundary (`["\u0041nn","\u0061"]`
   does not make `Anna`), and a scoped `leak-ok=` allowance
@@ -478,11 +533,17 @@ escaped backtick):
   original after a `\u201c` or `\r` escape refuses, while
   `\u0042Anna` (decodes to the longer word `BAnna`) and a
   literal escaped backslash-n pass. Malformed JSON (in a
-  JSON column or in text) is not decoded and keeps the
-  raw/canonical result, which still refuses a raw copy;
-  a JSON scalar or bare `\u` escapes in a text column are
-  likewise raw/canonical only -- the `kept_text` receipt
-  warning states this bound. Bare `keep leak-ok` columns are
+  JSON column or in text) is not decoded as a document and
+  keeps the raw/canonical result, which still refuses a raw
+  copy; a JSON scalar or bare `\u` escapes in a text column
+  are likewise not decoded as a document -- the `kept_text`
+  receipt warning states this bound -- apart from the
+  ASCII-only JSON form above, which is searched in the
+  SQL-decoded kept value in all of those shapes. A copy that
+  mixes raw non-ASCII bytes with `\u` escapes for other
+  characters of the same original in such a shape is not
+  caught by that needle (the whole-valid-JSON decoding above
+  still catches it there). Bare `keep leak-ok` columns are
   excluded by name, scoped `leak-ok=` columns are searched
   with only their named sources suppressed. An odd-length `X'..'` kept literal
   refuses undecodable, as `--values` does. Still not decoded:
@@ -583,7 +644,21 @@ isolated child RSS, default disk budget): 4M rows
 1,350,711,122 B (~7.1x input), 54.9 s -- under the
 50 MiB RSS target at 8M, with the 16 MiB Bloom cap not
 yet binding at these sizes (it bounds Bloom memory as
-originals grow past them, at candidate-spill cost).
+originals grow past them, at candidate-spill cost). The
+multi-column shape at the same row count
+(`stress15.py 8`, isolated child RSS, default disk
+budget): 8M rows with four masked columns (id, email,
+phone, city -- 8M distinct values each, 32M masked
+originals) plus a kept note, 756,690,159 B in, passes
+the default disk budget with disk `peak_observed`
+6,941,896,043 B (~9.2x input) against a budget/estimate
+of 7,019,926,631 B -- 99% of the default budget, so a
+slightly different shape at this size may refuse and
+need a raised `--disk-budget` -- at 57.4 MiB RSS in
+340.4 s. That is a different shape from the 8M
+distinct-phone rows in one masked column above and from
+the 1.4M-row four-column dump below; none of the three
+numbers stands in for the others.
 Repeated values spill a record per row on disk but stage
 one needle per distinct value. A single 16 MiB literal masks at ~36 MiB
 RSS. Declared caps refuse rather than exceed: token 17 MiB,
@@ -600,11 +675,13 @@ included) awaits the same load. The MariaDB 11.8
 NOTE_VERBOSITY header and closing lines were verified
 against a real mariadb-dump 11.8.3 dump (see above).
 Tested size here: clean synthetic dumps up to 1.4M rows
-(~160 MiB, four masked columns plus a kept note) and 8M
+(~160 MiB, four masked columns plus a kept note), 8M
 distinct-phone rows in one masked column (~191 MiB in,
-40.1 MiB RSS, ~1.35 GB disk peak) pass the default disk
-budget; larger inputs, and multi-column shapes at
-multi-million rows (~0.5-1 GiB), are untested on this
-machine and may need a raised `--disk-budget` -- the
-estimate is a heuristic, not a bound, and live checkpoints
-refuse closed past it.
+40.1 MiB RSS, ~1.35 GB disk peak), and 8M rows with four
+masked distinct columns plus a kept note (756,690,159 B
+in, 57.4 MiB RSS, 6,941,896,043 B disk peak at 99% of
+the default budget, 340.4 s) pass the default disk
+budget; larger inputs are untested on this machine and
+may need a raised `--disk-budget` -- the estimate is a
+heuristic, not a bound, and live checkpoints refuse
+closed past it.

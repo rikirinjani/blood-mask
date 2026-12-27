@@ -1,0 +1,3 @@
+USE `synthetic`;
+CREATE TABLE `t` (`name` varchar(50) COLLATE utf8mb4_bin, `doc` text) ENGINE=InnoDB;
+INSERT INTO `t` VALUES ('José Example',X'7b2274223a2278227d0a7b2274223a224a6f735c7530306539204578616d706c65227d');

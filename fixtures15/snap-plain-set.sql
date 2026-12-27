@@ -1,0 +1,10 @@
+USE `shop`;
+CREATE TABLE `g` (`id` int);
+SET @saved_cs_results = @@character_set_results;
+SET character_set_results = utf8mb4;
+SET @saved_sql_mode = @@sql_mode;
+SET sql_mode = 'STRICT_TRANS_TABLES';
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `trg` BEFORE INSERT ON `g` FOR EACH ROW SET @x = NEW.id */;
+SET sql_mode = @saved_sql_mode;
+SET character_set_results = @saved_cs_results;
+INSERT INTO `g` VALUES (1);
