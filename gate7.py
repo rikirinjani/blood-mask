@@ -12,7 +12,7 @@ null / fixed:VALUE with type + NOT NULL checked, mask on
 date/bigint refuses by name. Collation migration a/A/a-space
 under general_ci vs 0900. key_id 32 hex, key length is not
 entropy. COMMENT on a masked column refuses without
-keep-meta. Small date fixture written for reviewer's server load.
+keep-meta. Small date fixture written for the server load.
 """
 import os
 import pathlib
@@ -137,7 +137,7 @@ def main():
     r, dst = mask("date-v7.sql", date_sql, date_pol,
                   "date-v7.masked.sql", extra=NS)
     out = dst.read_bytes() if dst.exists() else b""
-    # fixture for reviewer's server load (synthetic only)
+    # fixture for the server load (synthetic only)
     (FIX / "date-v7.masked.sql").write_bytes(out)
     check("dates: born DATE NULL->null, hired NOT NULL->fixed, "
           "phone BIGINT->null, NULL stays NULL under fixed",

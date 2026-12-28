@@ -19,8 +19,8 @@ a Delta v4 snapshot stream (`--snapshot`) for blood-delta.
 Synthetic dumps only in development; experimental,
 not production-safe (unaudited Blood std.crypto).
 
-Status: v20.3 (package 0.20.3) built and gated locally on
-wholly synthetic data. v20 adds
+Status: v20.3 (Blood package `mask` 0.20.3, entry
+`mask.main`) gated on wholly synthetic data. v20 adds
 latin1_swedish_ci (class 1, below) and the DEFAULT rule
 for non-keep columns (below); v20.1 refuses a
 latin1-encoded dump file (below); v20.2 restores the
@@ -85,7 +85,7 @@ warning for every kept text column.
   as they are -- check them before sharing.
 - `--chunk`/`--split` are an in-memory split-invariance
   diagnostic, not for real dumps. No MariaDB/MySQL load gate
-  runs on this machine (see Known limits).
+  is included in the gates below (see Known limits).
 
 Normal mode streams with bounded memory (fixed buffers,
 token/statement caps, disk spill for distinct/needle records
@@ -101,12 +101,45 @@ in-memory pipeline as a split-invariance diagnostic (not for
 real dumps: in memory, no spill privacy or disk budget;
 output is still 0600). See `DESIGN.md` and `REPORT.md`.
 
+## Quickstart (synthetic example)
+
+Requires the Blood 0.0.22 toolchain on `PATH`
+(`export PATH=$HOME/.blood/toolchains/v0.0.22:$PATH` if that is
+where it is installed). Project name is blood-mask; the Blood
+package and the built binary are both named `mask`
+(package `mask` 0.20.3, entry `mask.main`).
+
+```
+blood check && blood test
+blood build -o mask
+cat > in.sql <<'SQL'
+USE `synthetic`;
+CREATE TABLE `users` (`id` int NOT NULL, `email` varchar(255) COLLATE utf8mb4_0900_ai_ci NOT NULL, PRIMARY KEY (`id`)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+INSERT INTO `users` VALUES (1,'alice@example.invalid'),(2,'bob@example.invalid');
+SQL
+cat > policy.txt <<'POL'
+`synthetic`.`users`.`id` keep
+`synthetic`.`users`.`email` mask link=email
+POL
+export BLOOD_MASK_KEY="$(openssl rand -hex 32)"   # demo key; use your own, one per recipient
+./mask --mask policy.txt in.sql out.sql
+grep -c example.invalid out.sql || true   # expect 0: both emails replaced by m-... pseudonyms
+./mask --check out.sql                    # parse only, write nothing
+```
+
+The explicit `COLLATE utf8mb4_0900_ai_ci` matters: a masked
+column with no known collation refuses (closed by default)
+unless the policy says `exact`. Every column needs a policy
+line; a missing or unknown column refuses and writes nothing.
+Synthetic data only -- see the warning at the top.
+
 ## Use
 
 ```
 export PATH=$HOME/.blood/toolchains/v0.0.22:$PATH
-blood check && blood test && blood lint
+blood check && blood test
 blood build -o mask
+# blood lint   # advisory only: currently reports findings and exits 1, so it is not chained above
 ./mask --copy IN.sql OUT.sql          # parse + re-emit; OUT identical to IN (UNMASKED, warns)
 ./mask --check IN.sql                 # parse only, write nothing
 ./mask --values IN.sql                # parsed row values, hex TSV (below)
@@ -118,8 +151,8 @@ python3 gate.py                       # 20 round-trip + 14 negatives
 python3 gate2.py                      # oracle/marker/policy/join
 python3 gate3.py                      # MariaDB oracle/collation/JSON/atomicity/spill
 python3 gate4.py                      # spill privacy/disk budget/CHECK/short column/literal RSS
-python3 gate5.py                      # real Maria/MySQL dumps/0900/FK/link/key-file/len
-python3 gate6.py                      # real server dumps/base36/namespace/key/kept-enum/GTID/disk/1M phones
+python3 gate5.py                      # server-shaped Maria/MySQL fixtures (synthetic)/0900/FK/link/key-file/len
+python3 gate6.py                      # real server dumps of made-up rows/base36/namespace/key/kept-enum/GTID/disk/1M phones
 python3 gate7.py                      # memory phases/leak boundary+leak-ok/null+fixed/collation migration/key_id/comment
 python3 gate8.py                      # fixed/marker on PK/UNIQUE refuse, CHECK/FK-null receipt, Python HMAC
 python3 gate9.py                      # escaped/trailing-space leak, /*M! whitelist, spill names, shared-prefix join, prefix-unique, chunk 0600
@@ -831,8 +864,8 @@ the default disk budget with disk `peak_observed`
 6,941,896,043 B (~9.2x input) against a budget/estimate
 of 7,019,926,631 B -- 99% of the then-default budget
 (3x masked+kept estimate term) -- at 57.4 MiB RSS in
-340.4 s. Independent review measured the same 8M-row
-shape (757 MB in) passing at 58 MiB RSS with a 6.9 GB
+340.4 s. A separate measurement of the same 8M-row
+shape (757 MB in) passed at 58 MiB RSS with a 6.9 GB
 disk peak, about 50% of the 12x-term default it was
 measured under; under the current 18x term that shape's
 default budget is ~18.4 GB and the same peak is ~38%
@@ -846,16 +879,16 @@ RSS. Declared caps refuse rather than exceed: token 17 MiB,
 statement 8 MiB/200k tokens, 1M pseudonyms or 1.5M needles
 per spill partition. `BLOOD_MASK_DEBUG_RSS=1` prints phase
 VmHWM (stream/distinct/collision/bloom/leak).
-No MariaDB/MySQL is available on this machine. Masked
+The gates in this repo do not load a server. Masked
 synthetic dumps have been loaded on MariaDB 10.11.14 and
 MySQL 8.0.46 with 0 errors/warnings and exact
-HEX/distinct/pairs, including the masked real-dump-shaped
-outputs in `fixtures6/`. The date fixture
+HEX/distinct/pairs, including the masked outputs of the real server
+dumps of made-up rows in `fixtures6/`. The date fixture
 `fixtures7/date-v7.masked.sql` (synthetic only, CREATE lines
-included) awaits the same load. The MariaDB 11.8
+included, generated by gate7.py) has not had the same load. The MariaDB 11.8
 NOTE_VERBOSITY header and closing lines were verified
 against a real mariadb-dump 11.8.3 dump (see above).
-Tested size here: clean synthetic dumps up to 1.4M rows
+Tested sizes (synthetic): clean synthetic dumps up to 1.4M rows
 (~160 MiB, four masked columns plus a kept note), 8M
 distinct-phone rows in one masked column (~191 MiB in,
 40.1 MiB RSS, ~1.35 GB disk peak), and 8M rows with four
@@ -863,8 +896,7 @@ masked distinct columns plus a kept note (756,690,159 B
 in, 57.4 MiB RSS, 6,941,896,043 B disk peak, 340.4 s;
 99% of the old 3x-term default budget, ~38% of the
 current 18x-term default) pass the default disk budget.
-Independent review also measured, under the 12x-term
-default: the 8M-row shape above (757 MB in) passing at
+Separate measurements under the 12x-term default: the 8M-row shape above (757 MB in) passing at
 58 MiB RSS / 6.9 GB disk peak (~50% of that default);
 4M accented rows (437 MB in) passing at 70 MiB RSS /
 7.6 GB disk peak (~95% of that default -- the thin
@@ -879,8 +911,8 @@ old 3x estimate was 740,739,005 B), and accented masked
 columns plus kept JSON text carrying a literal `\u`
 escape (98,002,634 B in, peak 1,607,832,415 B, 62.8% of
 the 2,561,778,416 B default; old estimate
-1,091,738,906 B). Larger inputs are untested on this
-machine and may need a raised `--disk-budget` -- the
+1,091,738,906 B). Larger inputs are untested and
+may need a raised `--disk-budget` -- the
 estimate is a heuristic, not a bound, and live
 checkpoints refuse closed past it.
 

@@ -19,7 +19,7 @@ short original after a JSON \\n/\\t escape is at a boundary,
 the JSON \\/ form is always staged, and a nulled
 trailing-space value is searched trimmed. README carries a
 production warning at the top and no round history or
-reviewer names.
+private names.
 """
 import os
 import pathlib
@@ -518,7 +518,7 @@ def main():
     check("README production warning at top",
           "NOT PRODUCTION-SAFE" in readme[:600]
           and "synthetic dumps" in readme[:600])
-    check("README no round history / reviewer names",
+    check("README no round history / private names",
           not re.search(r"\b(D\157ts|D\165et)\b", readme)
           and not re.search(r"\b[Rr]ound \d", readme)
           and not re.search(r"\bseq \d", readme))

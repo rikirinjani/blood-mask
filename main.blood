@@ -63,7 +63,7 @@ namespace mask
 // `default`, a COMMENT string mentioning DEFAULT, and
 // ON DELETE/UPDATE SET DEFAULT do not trigger the rule.
 // HMAC prefix stays blood-mask/v6.
-// v19 (external review): (1) a short original in quoted
+// v19: (1) a short original in quoted
 // text inside valid JSON no longer leaks -- a decoded
 // JSON string entry carrying a single quote now gets the
 // whole-text unescape passes too (byte 39 joins {, [ and
@@ -89,10 +89,10 @@ namespace mask
 // receipted below_estimate_budget=live_cap). (3) The
 // masked+kept term of the default estimate is 18x input,
 // not 12x: wider-script (Cyrillic/Arabic) names spill
-// more per input byte, and independent review measured a
+// more per input byte, and a separate measurement found a
 // 4M-row accented shape at ~95% of the 12x default.
 // HMAC prefix stays blood-mask/v6.
-// v18 (external review): explicit opt-in below the disk
+// v18: explicit opt-in below the disk
 // preflight estimate. The estimate is conservative (v17:
 // masked+kept 12x input; a 50k short-row shape peaks at
 // ~51% of it, the gate17 1M shape at ~64%), so a user who
@@ -116,7 +116,7 @@ namespace mask
 // and with --snapshot (its --disk-budget is already a
 // live cap only, so the waiver would be a no-op claim).
 // HMAC prefix stays blood-mask/v6.
-// v17 (external review): the masked+kept part of the disk
+// v17: the masked+kept part of the disk
 // preflight estimate is 12x input, not 3x. Live temp+spill
 // scales with the number of values (fixed-size distinct /
 // needle / span records per value), not with input bytes, so
@@ -136,7 +136,7 @@ namespace mask
 // raising the estimate also raises that bar; a budget at or
 // above the estimate is still enforced live at checkpoints.
 // HMAC prefix stays blood-mask/v6.
-// v16 (external review): a short original after a JSON escape
+// v16: a short original after a JSON escape
 // in kept text that is not a whole valid JSON document --
 // log prefix, JSON-lines, truncated JSON, payload={...}, a
 // BOM prefix, form data -- no longer leaks: when the
@@ -154,7 +154,7 @@ namespace mask
 // malformed JSON, decoded/searched the same way, and
 // receipted as json_depth_over_limit; malformed JSON is
 // not counted there. HMAC prefix stays blood-mask/v6.
-// v15 (external review): a non-ASCII original also stages its
+// v15: a non-ASCII original also stages its
 // ASCII-only JSON form (ensure-ascii \\uXXXX, surrogate pairs
 // above U+FFFF, plus the \\/ form when it contains a slash) in
 // the decoded kept-value needle set, searched in the SQL-decoded
@@ -179,7 +179,7 @@ namespace mask
 // unknown conditional fragments still refuse, and the SET
 // lines are not modelled as session state. HMAC prefix
 // stays blood-mask/v6.
-// v14 (external review): JSON object member names are searched
+// v14: JSON object member names are searched
 // decoded as well as string values (a kept {"\\u0041nna":1}
 // refuses a masked Anna; duplicate member names, nested
 // numeric/string arrays and valid escape pairs included, each
@@ -198,7 +198,7 @@ namespace mask
 // (two on the long-needle join) instead of growing uncapped;
 // past the cap false positives cost candidate spill/time,
 // never correctness. HMAC prefix stays blood-mask/v6.
-// v13 (external review): disk checkpoints no longer double-count
+// v13: disk checkpoints no longer double-count
 // spill files already in disk_base (clean 1.1-1.4M-row dumps pass
 // the default budget again); a trailing-space original is also
 // searched trimmed for EVERY action and collation (mask under
@@ -238,7 +238,7 @@ namespace mask
 // the JSON \/ form is always staged when the original has a
 // slash, and a nulled trailing-space value is also searched
 // trimmed. HMAC prefix stays blood-mask/v6: fakes join.
-// v11 (external review): plain IN OUT refuses -- an identical
+// v11: plain IN OUT refuses -- an identical
 // unmasked copy now needs explicit --copy (and warns), so a
 // forgotten --mask cannot silently ship the original; the
 // receipt lists every kept text column with a whole-value-only
@@ -501,7 +501,7 @@ fn lex(data: [u8], mut kinds: Vec<u64>, mut starts: Vec<u64>,
             kind = T_WORD
             // Prefixed literal: _charset'...', _binary'...', N'..',
             // X'..', B'..'. A charset introducer may have whitespace
-            // before the quote (_binary 'x', review oracle).
+            // before the quote (_binary 'x', server oracle).
             let qi = i
             if data[s] == 95 {
                 while qi < n && is_ws(data[qi]) { qi += 1 }
@@ -750,7 +750,7 @@ fn count_quoted(data: [u8], s: u64, e: u64) -> (bool, u64) {
     (true, count)
 }
 
-// Session SQL_MODE (round 2, review): only the exact forms
+// Session SQL_MODE (round 2): only the exact forms
 // mysqldump emits are accepted -- saving @@SQL_MODE, setting
 // 'NO_AUTO_VALUE_ON_ZERO' (or ''), and restoring @OLD_SQL_MODE. Any
 // other SQL_MODE mention (plain SET, SESSION/GLOBAL, or inside an
@@ -1792,7 +1792,7 @@ struct Col {
     not_null: bool, unsigned: bool, scale: u64
     // norm: 0 unsupported/unknown, 1 _ci pad-space, 2 _bin raw,
     // 3 _ci nopad (lower-case only), 4 0900_ai_ci (lower-case
-    // only, NO PAD; review measured on MySQL 8.0.46),
+    // only, NO PAD; measured on MySQL 8.0.46),
     // 5 JSON exact text, 6 policy exact-bytes opt-in (5/6 are
     // raw like 2 but a different link domain class)
 }
@@ -2438,7 +2438,7 @@ fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
     false
 }
 
-// Snapshot-only surrounding SET forms (Delta v6 review): the
+// Snapshot-only surrounding SET forms (Delta v6): the
 // saved/restore lines mysqldump/mariadb-dump write around a
 // view or trigger definition, plus the trigger's own
 // sql_mode. Nothing is loaded from a snapshot stream and
@@ -3114,7 +3114,7 @@ fn coll_norm(coll: str) -> u64 {
     }
     if coll == "utf8mb4_0900_ai_ci" {
         // MySQL 8 default, NO PAD: lower-case only, trailing
-        // spaces kept. Review measured exactly this rule
+        // spaces kept. Measured exactly this rule
         // on MySQL 8.0.46 (14,091 = 14,091 groups over 36,120
         // printable-ASCII strings; lower+strip was wrong).
         // Printable ASCII only, like classes 1/3: accents and
@@ -3568,7 +3568,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // n = UNIQUE (col(n)), 18446744073709551615 = functional-index
 // expression naming the column. A masked fake shares the m-
 // prefix, so a prefix shorter than the fake can collide on
-// load (40 fakes, 25 distinct 3-char prefixes, review)
+// load (40 fakes, 25 distinct 3-char prefixes)
 // even though full fakes are distinct; analyze_create_table
 // refuses mask there. Composite included: the other columns
 // varying is not modelled.
@@ -9669,7 +9669,7 @@ fn lex_one(d: [u8], i: u64, eof: bool) -> (u64, u64, u64, str) {
         }
         if j == n && !eof { return (1, 0, 0, "") }
         // charset introducer may have whitespace before the quote
-        // (_binary 'x', review oracle)
+        // (_binary 'x', server oracle)
         let qi = j
         if d[i] == 95 {
             while qi < n && is_ws(d[qi]) { qi += 1 }
@@ -14389,7 +14389,7 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         // wider-script (Cyrillic/Arabic) names spill more
         // per input byte (multi-byte needles in both sets
         // plus the ASCII-only JSON form), and independent
-        // review measured a 4M-row accented shape (437 MB
+        // a separate measurement found a 4M-row accented shape (437 MB
         // in) peaking ~7.6 GB, ~95% of the 12x default --
         // too thin a margin for a default. The estimate
         // stays a heuristic: extreme shapes past it refuse

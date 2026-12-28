@@ -80,7 +80,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 1
 
-    # --- real server dumps ---
+    # --- real server dumps of made-up rows ---
     masked = {}
     for name in ("server-maria", "server-mysql"):
         r, dst = mask(name + ".sql", None, SERVER_POL,

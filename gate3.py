@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """blood-mask v3 gate.
 
-Synthetic data only. Checks: reviewer's MariaDB 10.11 server oracle
+Synthetic data only. Checks: the MariaDB 10.11 server oracle
 (rows 1-7 exact HEX, NO_BACKSLASH_ESCAPES line refused), the
 tested-collation rule with exact-bytes opt-in, whole-column JSON
 masking with NULL/'NULL'/JSON-null/empty distinction, failure
@@ -92,8 +92,8 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 2
 
-    # ---------- Review server oracle (MariaDB 10.11) ----------
-    # Exact fixture from the review; row 1's b literal swallows
+    # ---------- Server oracle (MariaDB 10.11) ----------
+    # Exact server fixture; row 1's b literal swallows
     # '),(9,' via the \' escape, which is the point.
     oracle_sql = (
         "CREATE TABLE `o` (`id` int, `a` varchar(40), `b` varbinary(40));\n"
@@ -104,7 +104,7 @@ def main():
         "(_binary 'q;\\n-- z',5,'/* no */'),"
         "(0x00FF27,6,'\\%\\_\\q'),(X'4142',7,'é');\n"
     )
-    # reviewer's measured HEX(a)/HEX(b) per id (empty text = b'', NULL=None)
+    # the measured HEX(a)/HEX(b) per id (empty text = b'', NULL=None)
     expected = {
         1: ("69742773", "7827292C28392C2779"),
         2: ("615C", "625C5C"),

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """blood-mask round-2 gate.
 
-Synthetic data only. No MariaDB/MySQL is available on this machine,
+Synthetic data only. The gates require no MariaDB/MySQL server,
 so the parsed-value oracle is independent: expected value bytes are
 written out by hand below from MySQL literal semantics and compared
-against `./mask --values` hex output. That is weaker than reviewer's
+against `./mask --values` hex output. That is weaker than a server's
 load-into-MariaDB SELECT HEX() check and is reported as such.
 
 Checks: value oracle, marker-per-column, qualified policy identity

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """blood-mask v19 gate.
 
-Synthetic only. Three external-review fixes:
+Synthetic only. Three fixes:
 
 1. Short-name leak in quoted text inside valid JSON: a
    decoded JSON string entry carrying a single quote now
@@ -23,7 +23,7 @@ Synthetic only. Three external-review fixes:
    compatibility no-op (receipted used/unused).
 
 3. The masked+kept estimate term is 18x input, not
-   12x (wider-script names; independent review measured
+   12x (wider-script names; a separate measurement found
    a 4M-row accented shape at ~95% of the 12x default):
    exact formulas for keep+nonkeep / no-keep / scoped,
    copy/values/snapshot unchanged.
@@ -416,8 +416,8 @@ def main():
           "quoted text" in readme
           and "no quote at all" in readme
           and "Windows path in JSON" in readme)
-    check("README independent-review sizes, no names",
-          "Independent review" in readme
+    check("README separate-measurement sizes, no names",
+          "Separate measurements" in readme
           and "757 MB" in readme and "437 MB" in readme
           and "53 MB" in readme and "95%" in readme
           and not re.search(r"\b(D\157ts|D\165et)\b", readme))

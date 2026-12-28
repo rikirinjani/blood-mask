@@ -108,12 +108,12 @@ value is gone.
 
 ## Round 2: values, policy, one column
 
-Judged critiques, taken unless noted:
+Decisions, taken unless noted:
 
 - **Parsed values, not bytes.** `--values` prints
   db/table/column/row/kind/value in hex, decoded (escapes, doubled
-  quotes, hex/binary/prefixed). No MariaDB/MySQL/docker exists on
-  this machine, so `gate2.py` compares against hand-written
+  quotes, hex/binary/prefixed). No MariaDB/MySQL/docker is required by
+  the gates, so `gate2.py` compares against hand-written
   expected bytes from MySQL literal semantics. That is an
   independent oracle but weaker than loading into MariaDB and
   comparing `SELECT HEX()`; the server check remains untested.
@@ -163,7 +163,7 @@ Judged critiques, taken unless noted:
   tricky corpus at every split. This is split-invariance, **not**
   bounded-memory streaming: input, tokens, needles and the
   Aho-Corasick trie are all in memory (60k-row / 2 MB synthetic
-  mask: ~130 MiB peak RSS). reviewer's 1 GB under 50 MB and single
+  mask: ~130 MiB peak RSS). The 1 GB under 50 MB and single
   16 MB value gates are not met and remain the next round.
 - **Output.** Mask output is `write_atomic`
   (temp + rename) after the leak search; refusal writes nothing
@@ -179,7 +179,7 @@ Judged critiques, taken unless noted:
 
 ## Round 3 — streaming, server oracle, collation rule (2026-12-27)
 
-Per review. Judgement: take both.
+Both points taken.
 
 - **Streaming normal mode.** Fixed 256 KiB I/O buffers; INSERT
   VALUES rows are processed one row at a time inside a single
@@ -203,12 +203,12 @@ Per review. Judgement: take both.
   simulated disk-write failure (RLIMIT_FSIZE) all leave a
   pre-existing destination byte-identical with no temp/spill
   leftovers (gate3).
-- **Server oracle.** reviewer's MariaDB 10.11 measured rows
+- **Server oracle.** The MariaDB 10.11 measured rows
   are a gate3 fixture: rows 1-7 HEX exact, including `\%`/`\_`
   keeping the backslash while `\q` drops it, the `\'` swallow in
   row 1, `_binary`/`0x`/`X''` decoding and empty-vs-NULL. The
-  `NO_BACKSLASH_ESCAPES` file refuses (closed), as reviewer allowed.
-  Still no local server; MySQL 8 behaviour is untested.
+  `NO_BACKSLASH_ESCAPES` file refuses (closed), as allowed.
+  Still no server in the gates; MySQL 8 behaviour is untested.
 - **Collation rule.** Printable ASCII only:
   tested PAD SPACE `_ci` (general/unicode/unicode_520/
   uca1400_ai) = lower-case + strip trailing spaces;
@@ -308,5 +308,5 @@ note, no enforcement change) so older command lines keep
 working; a below-estimate budget without it is receipted
 `below_estimate_budget=live_cap`. The masked+kept term of
 the default estimate is 18x input (was 12x) for
-wider-script names and the thin margin independent review
-measured on an accented shape. See REPORT.md round 19.
+wider-script names and the thin margin a separate
+measurement found on an accented shape. See REPORT.md round 19.

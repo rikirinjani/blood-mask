@@ -2,8 +2,8 @@
 """blood-mask v5 gate.
 
 Synthetic data only. Real-mysqldump-shaped MariaDB 10.11 and
-MySQL 8.0 fixtures (hand-written to reviewer's measured forms; no
-local server), 0900_ai_ci norm, MariaDB longtext+json_valid JSON,
+MySQL 8.0 fixtures (hand-written to the measured forms; no
+server in the gate), 0900_ai_ci norm, MariaDB longtext+json_valid JSON,
 per-link-group fake length, FOREIGN KEY policy, explicit link
 domains, private key file, deterministic len=15 collision pair.
 """

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v11 gate (external review).
+"""blood-mask v11 gate.
 
 Synthetic only. Plain IN OUT refuses naming --copy/--mask
 (an identical unmasked copy needs explicit --copy and warns);

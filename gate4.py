@@ -9,7 +9,7 @@ peak reported), 16 MiB literal RSS under 50 MiB, CHECK
 constraint refusal by name with check-ok opt-out, fake
 length/alphabet short-column refusal at CREATE time, Bloom
 candidate exact verification, and the strict-mode synthetic
-oracle dump for reviewer (<3 KB masked CREATE/INSERT, no originals).
+oracle dump for server loading (<3 KB masked CREATE/INSERT, no originals).
 """
 import os
 import pathlib
@@ -356,7 +356,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           and not leftovers(OUT),
           f"rss={rss:.1f}MiB wall={time.time()-t0:.2f}s")
 
-    # ---------- strict-mode oracle dump for reviewer ----------
+    # ---------- strict-mode oracle dump for server loading ----------
     oracle_sql = """/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
 USE `synthetic`;
 CREATE TABLE `accounts` (`id` int NOT NULL, `email` varchar(255) COLLATE utf8mb4_general_ci, `phone` varchar(31) COLLATE utf8mb4_general_ci, `code` varchar(31) COLLATE utf8mb4_general_ci, `status` varchar(10), `joined` date, `doc` json, `note` text COLLATE utf8mb4_general_ci, `age` int, PRIMARY KEY (`id`), UNIQUE KEY `uq_email` (`email`), UNIQUE KEY `uq_code` (`code`), CHECK (`age` >= 0)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
