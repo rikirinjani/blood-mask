@@ -346,7 +346,7 @@ namespace mask
 // (then masked-<24 lowercase hex> = 31 chars, 96 bits; JSON 33;
 // MARKER 6 / JSON 8) so cross-dump joins under one key keep
 // working; columns that cannot hold the fake refuse instead of
-// truncating on load.
+// truncating on load: a non-strict load cuts silently.
 // Normal mode is streaming/bounded (see the streaming section near
 // the end): fixed buffers, a token cap, disk spill for distinct /
 // needle / collision records, temp-file output renamed only on
@@ -1906,8 +1906,9 @@ fn map_db_out(ctx: Ctx, db: str) -> str {
 // under the same key); a bare DOMAIN word is the pre-v5 spelling
 // of link=DOMAIN. With no domain the fully qualified column is
 // its own domain, so unrelated columns/datasets never correlate
-// by accident.
-// len= sets the fake length for the whole link group phones cannot hold the default 31-char fake);
+// by accident (the pre-v5 default was the column name).
+// len= sets the fake length for the whole link group
+// (varchar(20) phones cannot hold the default 31-char fake);
 // the fake is m- + (len-2) base36 digits, so len=15
 // carries 67 bits and len=31 about 150;
 // every column in one domain must agree on len and, once the
@@ -2269,7 +2270,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
     (true, "", pols)
 }
 
-// Scope every link domain to a dataset namespace : without it, the default qualified-column domain
+// Scope every link domain to a dataset namespace: without it, the default qualified-column domain
 // correlates unrelated databases that share schema names
 // under the same key. --namespace NAME makes the effective
 // domain ns:<len>:<NAME>:<domain> for default and explicit
@@ -2420,7 +2421,8 @@ fn cond_inner_norm(data: [u8], s: u64, e: u64) -> str {
 
 // A conditional comment is allowed in values/mask mode only as an
 // allowlisted SET or ALTER TABLE ... DISABLE/ENABLE KEYS. Views,
-// routines, DEFINER fragments and bare literals refuse.
+// routines, DEFINER fragments and bare literals refuse:
+// originals sit in view conditions and routine bodies.
 fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
     if is_allowed_maria_cond(data, s, e) { return true }
     if is_maria_cond(data, s, e) { return false }
@@ -3042,7 +3044,8 @@ fn lower_str(s: str) -> str {
 }
 
 // Character sets whose bytes cannot hide a 0x5c trail byte that
-// would change escape parsing on the server. utf8 is MySQL's utf8mb3 alias.
+// would change escape parsing on the server; big5/gbk/sjis
+// refuse. utf8 is MySQL's utf8mb3 alias.
 fn charset_ok(cs: str) -> bool {
     // v20: latin1 joins the modelled charsets, but only
     // paired with latin1_swedish_ci (latin1_pair_ok below
@@ -3079,7 +3082,8 @@ fn latin1_pair_ok(cs: str, coll: str) -> bool {
 
 // Normalisation class for a collation, or 0 = unsupported (refuse
 // to mask under it rather than approximate). Short tested list
-//: class 1 = PAD SPACE _ci (lower-case + strip
+// (measured on MariaDB 10.11 over 1-2 char printable ASCII
+// strings): class 1 = PAD SPACE _ci (lower-case + strip
 // trailing spaces): general_ci, unicode_ci, unicode_520_ci,
 // uca1400_ai_ci. Class 3 = general_nopad_ci (lower-case only, no
 // trailing-space stripping). Class 2 = _bin raw bytes. Anything
@@ -5386,7 +5390,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     }
                 }
             }
-            // null / fixed:: type + NOT NULL
+            // null / fixed: type + NOT NULL
             // checked here, before any row is read
             if ctx.pols[pi].action == 3 {
                 if ctx.cols[cidx].not_null {
@@ -5453,7 +5457,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // CHECK constraints naming a masked/marker column refuse
         // by name unless that column's policy says check-ok: the
         // fake (masked-<hex>) will usually fail a format CHECK on
-        // load, and we do not model CHECK
+        // load (error 4025), and we do not model CHECK
         // expressions. A CHECK over keep columns only passes.
         for si in 0..seg_starts.len() {
             let sa = seg_starts[si]
@@ -6542,7 +6546,8 @@ fn pseudo_safe_1pct(fake_len: u64) -> str {
 }
 
 // Key fingerprint for the receipt: first 32 hex (128 bits) of
-// HMAC(key, fixed text). Two dumps sharing
+// HMAC(key, fixed text); 8 hex was a 32-bit id two different
+// keys could plausibly share. Two dumps sharing
 // a key id share a key, so their rows can be matched by anyone
 // holding both; one key per recipient. Never the key itself.
 // The key must be at least 32 bytes long; that is a length
@@ -7781,7 +7786,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let typ = ctx.cols[cidx].typ.clone()
     if ctx.pols[pi].action == 2 && is_numeric_type(typ.clone()) {
         // marker on a numeric column replaces with 0 (marker test
-        // must be able to cover every column,)
+        // must be able to cover every column)
         if kinds[vt] != T_NUMBER
             && !sym_is(data, kinds, starts, vt, 43)
             && !sym_is(data, kinds, starts, vt, 45)
@@ -8507,7 +8512,7 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if has_cond {
         // GTID_PURGED set carries a /*!80000 '+'*/ fragment;
         // name the way out instead of the generic refusal
-        //. Values mode may pass it.
+        // Values mode may pass it.
         let norm = normalised(data, starts[first], ends[b - 1])
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
                           "GTID_PURGED") {
@@ -8627,7 +8632,9 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             return (false, starts[first], latin1_client_msg())
         }
         // GTID_PURGED is diagnostic-only: values may pass it, mask
-        // refuses
+        // refuses: mysqldump writes SQL_LOG_BIN only together with
+        // GTID_PURGED, and an ordinary user cannot load it
+        // (error 1227); name the way out.
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
                           "GTID_PURGED") {
             if ctx.mode == 2 { return (true, 0, "") }
@@ -9528,7 +9535,8 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
             return (false, 0, leak_msg2, stats, [], "")
         }
     }
-    // final whole-file leak search, case-insensitive:
+    // final whole-file leak search, case-insensitive
+    // (span/boundary/attribution rules in leak_check_memory):
     // a masked original surviving in a comment, a kept column or
     // anywhere else refuses the whole run (hit=value: only a
     // decoded member-name entry reports hit=member_name)
@@ -10272,7 +10280,7 @@ fn span_suppresses(pipe: Pipe, pos: u64, len: u64, pi: u64,
 // verified by stat; false (and the file removed) if it exists,
 // cannot be created, or the mode cannot be set/verified. Spill
 // records hold masked originals, as sensitive as the dump
-//, so a platform that cannot honour 0600 refuses.
+// records, so a platform that cannot honour 0600 refuses.
 fn create_exclusive(path: str) -> bool needs { std.sys.Fs } {
     let fd = try { std.sys.Fs.open(path.clone(),
                                    std.sys.OpenHow.CreateNew)? }
@@ -10545,7 +10553,7 @@ fn leak_fail(mut pipe: Pipe, pi: u64, count: u64,
     pipe_fail(mut pipe, 0, msg)
 }
 
-// Phase high-water RSS for the memory breakdown : BLOOD_MASK_DEBUG_RSS=1 prints VmHWM at each stage
+// Phase high-water RSS for the memory breakdown: BLOOD_MASK_DEBUG_RSS=1 prints VmHWM at each stage
 // boundary to stderr. Linux /proc; silently absent elsewhere.
 fn debug_rss(pipe: Pipe, phase: str) needs { std.sys.Fs, std.sys.Stdio } {
     if !pipe.debug_rss { return }
@@ -10686,7 +10694,7 @@ fn disk_observe_files(mut pipe: Pipe, temp_path: str) -> bool
 // old name appended the seed to the parent path at every
 // recursive split, so depth ~6 passed 255 bytes and normal
 // data failed ENAMETOOLONG depending on pid/nonce length
-//. The base argument is ignored now;
+// The base argument is ignored now;
 // every spill file lives in the work dir by construction.
 fn pipe_unique_path(mut pipe: Pipe, _base: str) -> str {
     pipe.counter += 1
@@ -15335,7 +15343,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if key.len() < 32 {
                 // weak key: one known value lets an attacker
                 // guess it, then try every phone number
-                //. 32 bytes is a length floor,
+                // 32 bytes is a length floor,
                 // not entropy.
                 std.sys.Stdio.eprintln(
                     "error: mask key under 32 bytes (closed; use 32+ random bytes, e.g. openssl rand -hex 32 -- length is not entropy, one key per recipient)")

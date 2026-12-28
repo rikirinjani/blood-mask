@@ -1005,7 +1005,7 @@ refused a legitimate run; live checkpoint enforcement kept.
 Regression: blood check ok, test 23/23, gate2 55/55, gate3
 30/30, gate4 21/21, gate8 17/17, gate9 35/35; Delta gate
 covers snapshot integration + truncation refusal. Synthetic
-only, local, Descriptors omit defaults,
+only, local. Descriptors omit defaults,
 non-PK indexes, enum/set members, auto_increment.
 
 ## Round 10 — decoded kept-value leak search (2026-12-27)
@@ -1185,7 +1185,7 @@ snapshot as Delta v2; README had no what/how/can't up top.
   --disk-budget. Distinct-needle staging per source column
   can stage the same norm once per link-domain sibling
   column (bounded by policy size, spill-counted).
-- Bare leak-ok kept for compatibility; deprecating it is a
+- Bare leak-ok kept for compatibility; deprecating it is an
   owner call, not taken here. Lint advice not cleaned.
 
 ## Round 12 — scoped suffix, disk estimate, leak copies (2026-12-27)
@@ -2006,7 +2006,7 @@ pseudonyms still join.
 
 Synthetic data only.
 External review
-(a reviewer on v17, optional refinement, owner-approved):
+(optional refinement, owner-approved):
 the conservative estimate (masked+kept 12x input) left a
 user who knows the free space between the actual peak
 and the estimate unable to state it as a hard cap,
@@ -2111,7 +2111,7 @@ pseudonyms still join.
   `REPORT.md`, rebuilt `mask` binary, generated
   `fixtures18/`/`out18/` gate artefacts (plus
   regenerated prior-gate artefacts). Nothing else
-  touched; 
+  touched.
 
 ### Failed / untested / not taken (v18)
 
@@ -2145,7 +2145,7 @@ pseudonyms still join.
 
 Synthetic data only.
 External review of
-v17/v18, three remaining items. Experimental, unaudited
+v17/v18: three remaining items. Experimental, unaudited
 `std.crypto`, no absence claim. HMAC prefix stays
 `blood-mask/v6`, pseudonyms still join.
 
