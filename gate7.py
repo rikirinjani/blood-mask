@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v7 gate (reviewer seq 804 / reviewer seq 803).
+"""blood-mask v7 gate.
 
 Synthetic only. Memory: isolated-RSS 1M phones + phase VmHWM
 (the v6 78.9 MiB was a cumulative/vfork child-RSS artifact).
@@ -109,7 +109,7 @@ def main():
         return 1
     NS = ("--namespace", "synthetic")
 
-    # --- dates/numbers: null + fixed (reviewer 803 check 3) ---
+    # --- dates/numbers: null + fixed ---
     date_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `people` (`id` int NOT NULL, "

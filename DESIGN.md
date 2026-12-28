@@ -2,8 +2,7 @@
 
 Status: v1 was a **lossless parser only**; round 2 (below) adds
 closed-by-default masking of one text column under a qualified
-policy. Local only,
-nothing published. All development and testing uses synthetic dumps;
+policy. All development and testing uses synthetic dumps;
 never develop or test against a real dump.
 
 ## Why closed by default
@@ -107,22 +106,22 @@ Gate before any real use: round-trip gate still 20/20, plus masked
 fixtures where every non-value byte is unchanged and every targeted
 value is gone.
 
-## Round 2 (reviewer seq 708 / reviewer seq 709): values, policy, one column
+## Round 2: values, policy, one column
 
 Judged critiques, taken unless noted:
 
-- **Parsed values, not bytes (reviewer check 1).** `--values` prints
+- **Parsed values, not bytes.** `--values` prints
   db/table/column/row/kind/value in hex, decoded (escapes, doubled
   quotes, hex/binary/prefixed). No MariaDB/MySQL/docker exists on
   this machine, so `gate2.py` compares against hand-written
   expected bytes from MySQL literal semantics. That is an
   independent oracle but weaker than loading into MariaDB and
   comparing `SELECT HEX()`; the server check remains untested.
-- **Marker test (reviewer check 2).** Policy action `marker` replaces
+- **Marker test.** Policy action `marker` replaces
   a whole column (`MARKER`, numeric `0`); gate2 repeats it for
   every column of a 3-column table (reordered INSERT column list)
   and diffs `--values` before/after: only that column changes.
-- **Originals outside rows (reviewer A).** Mask/values mode refuses
+- **Originals outside rows.** Mask/values mode refuses
   triggers, views, routines, events, `DELIMITER`, DEFINER/conditional
   fragments, generated columns, and any body literal in CREATE
   TABLE (DEFAULT/ENUM/COMMENT/partition). JSON columns cannot be
@@ -131,14 +130,14 @@ Judged critiques, taken unless noted:
   Aho-Corasick, ASCII case-insensitive, whole output file, before
   the atomic write. Values shorter than 4 bytes are not searched
   (false positives) — a stated gap.
-- **Collation (reviewer B, reviewer).** Normalisation follows the column
+- **Collation.** Normalisation follows the column
   collation: known PAD SPACE `_ci` folds ASCII case + trailing
   spaces, `_bin` is raw. `utf8mb4_0900_ai_ci` (NO PAD), unknown
   collations, unresolved collation, mixed normalisation classes
   in one domain, and non-ASCII under `_ci` all refuse instead of
   approximating accent folding. Pseudonym length vs `varchar(n)`
   and distinct counts per domain are checked; collisions refuse.
-- **Qualified policy identity (reviewer).** Policy keys are
+- **Qualified policy identity.** Policy keys are
   backtick-quoted `(database, table, column)` triples, never bare
   names split on dots. Current database is tracked through `USE`;
   qualified writes interleaved across databases resolve by
@@ -147,7 +146,7 @@ Judged critiques, taken unless noted:
   output. Counts are reported without original values. A `drop`
   disposition is **not** implemented (it would need DDL rewrite);
   unknown actions refuse.
-- **Session state (reviewer).** `SET` in mask/values mode is an
+- **Session state.** `SET` in mask/values mode is an
   allowlist of the exact mysqldump header/footer forms, plain and
   inside executable `/*!...*/` comments. `SQL_MODE` is tightened
   in every mode: only save / `'NO_AUTO_VALUE_ON_ZERO'` / `''` /
@@ -155,7 +154,7 @@ Judged critiques, taken unless noted:
   SESSION/GLOBAL forms and other modes refuse before any output.
   `SET NAMES` accepts utf8mb4/utf8 only; big5/gbk/sjis character
   sets refuse in DDL too (0x5c trail bytes).
-- **Streaming split tests (reviewer C), partially.** The lexer is
+- **Streaming split tests, partially.** The lexer is
   incremental (`--chunk N`, `--split K`): pieces are lexed with a
   3-token holdback (widest merge is number+`e`+sign) and
   unterminated-token holdback, producing the identical token
@@ -166,7 +165,7 @@ Judged critiques, taken unless noted:
   Aho-Corasick trie are all in memory (60k-row / 2 MB synthetic
   mask: ~130 MiB peak RSS). reviewer's 1 GB under 50 MB and single
   16 MB value gates are not met and remain the next round.
-- **Output (reviewer D).** Mask output is `write_atomic`
+- **Output.** Mask output is `write_atomic`
   (temp + rename) after the leak search; refusal writes nothing
   and leaves a pre-existing output untouched.
 - **Not taken:** refusing dumps without a `-- Dump completed`
@@ -180,7 +179,7 @@ Judged critiques, taken unless noted:
 
 ## Round 3 — streaming, server oracle, collation rule (2026-12-27)
 
-Per reviewer seq 719 / reviewer seq 721. Judgement: take both.
+Per review. Judgement: take both.
 
 - **Streaming normal mode.** Fixed 256 KiB I/O buffers; INSERT
   VALUES rows are processed one row at a time inside a single
@@ -189,7 +188,7 @@ Per reviewer seq 719 / reviewer seq 721. Judgement: take both.
   beyond). One token is capped at 17 MiB, so a 16 MiB literal
   fits and an 18 MiB one refuses. `--chunk`/`--split` retain the
   v2 in-memory pipeline purely as a split-invariance diagnostic;
-  `--lex-only` counts streaming tokens (reviewer's lexer-alone probe).
+  `--lex-only` counts streaming tokens.
 - **Spill, not RAM, for set-shaped state.** Distinct-value,
   needle (masked-original) and pseudonym-collision records are
   appended to temp spill files beside the output and partitioned
@@ -204,13 +203,13 @@ Per reviewer seq 719 / reviewer seq 721. Judgement: take both.
   simulated disk-write failure (RLIMIT_FSIZE) all leave a
   pre-existing destination byte-identical with no temp/spill
   leftovers (gate3).
-- **Server oracle.** reviewer's MariaDB 10.11 measured rows (seq 721)
+- **Server oracle.** reviewer's MariaDB 10.11 measured rows
   are a gate3 fixture: rows 1-7 HEX exact, including `\%`/`\_`
   keeping the backslash while `\q` drops it, the `\'` swallow in
   row 1, `_binary`/`0x`/`X''` decoding and empty-vs-NULL. The
   `NO_BACKSLASH_ESCAPES` file refuses (closed), as reviewer allowed.
   Still no local server; MySQL 8 behaviour is untested.
-- **Collation rule (reviewer measured).** Printable ASCII only:
+- **Collation rule.** Printable ASCII only:
   tested PAD SPACE `_ci` (general/unicode/unicode_520/
   uca1400_ai) = lower-case + strip trailing spaces;
   `general_nopad_ci` = lower-case only; `_bin` = raw bytes.
@@ -218,14 +217,14 @@ Per reviewer seq 719 / reviewer seq 721. Judgement: take both.
   `_ci` (trailing tab included) — refuses naming the column,
   unless the policy adds `exact` for exact-bytes normalisation.
   Accent folding is never approximated; café != cafe under exact.
-- **JSON / NULL distinctions (reviewer).** Whole-column JSON masking
+- **JSON / NULL distinctions.** Whole-column JSON masking
   only; original must validate as JSON, fake is a JSON string so
   MariaDB's json_valid check still passes. SQL NULL stays NULL,
   JSON `null`, `''` and `'NULL'` are masked distinctly. Nested
   JSON policy refuses.
 
 
-## Round 5 notes (reviewer seq 776 / reviewer seq 778)
+## Round 5 notes
 
 Server gate passed (MariaDB 10.11.14 + MySQL 8.0.46). Link
 domains are explicit for correlation: no domain means the
@@ -238,7 +237,7 @@ masked in one domain, validated at end of dump. 0900_ai_ci is
 lower-case-only norm; MariaDB longtext+json_valid(same column)
 is JSON. See REPORT.md round 5.
 
-## Round 6 notes (reviewer seq 788 / reviewer seq 791)
+## Round 6 notes
 
 Fake is m-<base36> (len15=67 bits); collation class is not in
 the HMAC message (normalised bytes only, mixed classes still
@@ -247,7 +246,7 @@ receipt key_id + safe_1pct per group; kept enum/default/
 comment literals pass, masked ones refuse; GTID refusal names
 --set-gtid-purged=OFF. See REPORT.md round 6.
 
-## Round 7 notes (reviewer seq 804 / reviewer seq 803)
+## Round 7 notes
 
 Memory was a measurement artifact plus one real quadratic:
 isolated 1M phones peak 11.2 MiB (gate parents inflated
@@ -269,7 +268,7 @@ migration is receipt-compare: norm classes printed, joins
 not guaranteed preserved. HMAC prefix stays blood-mask/v6.
 See REPORT.md round 7.
 
-## Round 8 notes (reviewer seq 813 / reviewer seq 814)
+## Round 8 notes
 
 Constraint completeness for constant dispositions: fixed:/
 marker refuse at CREATE TABLE on any PRIMARY/UNIQUE key

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v9 gate (reviewer seq 830 / reviewer seq 832).
+"""blood-mask v9 gate.
 
 Synthetic only. Escaped-form leak search (SQL backslash,
 doubled quotes, backslash, newline, JSON quotes, comment),
@@ -98,7 +98,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr); return 1
     NS = ("--namespace", "synthetic")
 
-    # --- escaped-form leaks refuse (reviewer 830.1) ---
+    # --- escaped-form leaks refuse ---
     cases = [
         ("esc-apostrophe",
          r"INSERT INTO `t` VALUES (1,'Bob O\'Example',"
@@ -170,7 +170,7 @@ def main():
           and dst.read_bytes() == b"SENTINEL",
           r.stderr.decode(errors="replace"))
 
-    # --- trailing-space trimmed needle (reviewer 830.2) ---
+    # --- trailing-space trimmed needle ---
     for name, rows in [
         ("trail-padded-first",
          "(1,'x@example.test  ','ok'),"
@@ -190,7 +190,7 @@ def main():
               and dst.read_bytes() == b"SENTINEL",
               r.stderr.decode(errors="replace"))
 
-    # --- /*M! executable whitelist (reviewer 830.3) ---
+    # --- /*M! executable whitelist ---
     payload = (BASE + "INSERT INTO `t` VALUES "
                "(1,'Bob Example','x') "
                "/*M! ,(2,'Carl Hidden','y') */;\n")
@@ -224,7 +224,7 @@ def main():
     r, _ = mask("hint", hint, POL, NS)
     check("/*+ hint comment refuses", r.returncode == 2)
 
-    # --- prefix-length UNIQUE (reviewer 832) ---
+    # --- prefix-length UNIQUE ---
     def uq_sql(keydef):
         return ("USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
                 "`name` varchar(100) COLLATE utf8mb4_general_ci, "
@@ -265,7 +265,7 @@ def main():
                 uq_sql("KEY `k_n` (`name`(3))"), pol2, NS)
     check("mask on plain prefix KEY passes", r.returncode == 0)
 
-    # --- --chunk output 0600 (reviewer 832) ---
+    # --- --chunk output 0600 ---
     r, dst = mask("chunk-mode", BASE +
                   "INSERT INTO `t` VALUES (1,'Bob Example','x');\n",
                   POL, ("--chunk", "7") + NS)
@@ -279,7 +279,7 @@ def main():
     check("normal mask output is 0600",
           r.returncode == 0 and mode == 0o600, oct(mode))
 
-    # --- shared prefix + spill names at scale (830.4/5) ---
+    # --- shared prefix + spill names at scale ---
     # 120k distinct URLs sharing https://example.test/ masked,
     # kept ref column with the same prefix and distinct ids:
     # v8 was quadratic here (16k rows 78s) and spill partition
@@ -340,7 +340,7 @@ def main():
           and dst.read_bytes() == b"SENTINEL",
           r.stderr.decode(errors="replace")[-300:])
 
-    # --- README limits stated (830.6) ---
+    # --- README limits stated ---
     readme = (ROOT / "README.md").read_text()
     for phrase in ["only whole values are searched",
                    "hex",

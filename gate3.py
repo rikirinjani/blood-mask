@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v3 gate (reviewer seq 719 / reviewer seq 721).
+"""blood-mask v3 gate.
 
 Synthetic data only. Checks: reviewer's MariaDB 10.11 server oracle
 (rows 1-7 exact HEX, NO_BACKSLASH_ESCAPES line refused), the
@@ -92,7 +92,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 2
 
-    # ---------- Reviewer seq 721 server oracle (MariaDB 10.11) ----------
+    # ---------- Review server oracle (MariaDB 10.11) ----------
     # Exact fixture from the review; row 1's b literal swallows
     # '),(9,' via the \' escape, which is the point.
     oracle_sql = (
@@ -163,7 +163,7 @@ def main():
           r.returncode != 0 and not dst.exists(),
           r.stderr.decode().strip())
 
-    # ---------- collation rule (reviewer seq 721 section 2) ----------
+    # ---------- collation rule ----------
     def coll_sql(coll, vals):
         rows = ",".join(f"({i},'{v}')" for i, v in enumerate(vals))
         return (f"USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
@@ -215,7 +215,7 @@ def main():
           r.returncode == 0 and len(codes) == 3
           and codes[0] == codes[1] and codes[2] != codes[0],
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
-    # v5 (reviewer seq 778, MySQL 8.0.46 measured): 0900_ai_ci is
+    # v5: 0900_ai_ci is
     # lower-case only, trailing spaces kept
     r, dst = mask("coll-0900.sql",
                   coll_sql("utf8mb4_0900_ai_ci", ["a", "A", "a "]),
@@ -249,7 +249,7 @@ def main():
           r.returncode != 0 and not dst.exists(),
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
 
-    # ---------- JSON whole-column (reviewer 719 / reviewer 721 section 4) ----------
+    # ---------- JSON whole-column ----------
     json_sql = """USE `synthetic`;
 CREATE TABLE `j` (`id` int, `doc` json, `note` varchar(50) COLLATE utf8mb4_general_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO `j` VALUES (1,'{"email":"zed@example.test","n":1}','NULL'),(2,'null',''),(3,NULL,'x'),(4,'""','y'),(5,'[1,"two",true]','z');

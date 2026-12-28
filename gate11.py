@@ -484,8 +484,11 @@ def main():
           and "blood-delta-stream<TAB>2" not in readme)
 
     # Delta v5 snapshot skips: view/trigger named via !skip,
-    # utf8mb3/latin1 tables carry unsupported_charset, and a
+    # utf8mb3 tables carry unsupported_charset, and a
     # mysqldump conditional PARTITION fragment is presence.
+    # v20: the CHARSET=latin1 table below (implicit
+    # latin1_swedish_ci) is modelled and no longer carries
+    # unsupported_charset, so the count is 1, not 2.
     skip_sql = ("USE `shop`;\n"
                 "CREATE TABLE `g` (`id` int PRIMARY KEY);\n"
                 "INSERT INTO `g` VALUES (1);\n"
@@ -512,12 +515,12 @@ def main():
           r.returncode == 0
           and "!skip\t73686f70\t76\tview\n" in out
           and "!skip\t73686f70\t747267\ttrigger\n" in out
-          and out.count("unsupported_charset") == 2
+          and out.count("unsupported_charset") == 1
           and ",partitioning" in out,
           out[:800] + r.stderr.decode(errors="replace")[-200:])
     src, _pf = write("values-v5-refuse", skip_sql, "")
     r = run(["--values", str(src)])
-    check("values mode still refuses view/trigger/latin1",
+    check("values mode still refuses view/trigger (latin1_swedish modelled since v20)",
           r.returncode == 2 and r.stdout == b"",
           r.stderr.decode(errors="replace")[-200:])
     check("README snapshot-only skip wording",

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v8 gate (reviewer seq 813 / reviewer seq 814).
+"""blood-mask v8 gate.
 
 Synthetic only. fixed:/marker on a PRIMARY/UNIQUE key column
 refuse at CREATE naming the key (inline, table-level, composite,
@@ -62,7 +62,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr); return 1
     NS = ("--namespace", "synthetic")
 
-    # Reviewer 814 check 1: fixed on UNIQUE single (table-level)
+    # fixed on UNIQUE single (table-level)
     sql = ("USE `synthetic`;\nCREATE TABLE `t` (`id` int NOT NULL, "
            "`phone` bigint NOT NULL, PRIMARY KEY (`id`), "
            "UNIQUE KEY `uq_phone` (`phone`)) ENGINE=InnoDB;\n"
@@ -82,7 +82,7 @@ def main():
     check("fixed on UNIQUE refuses in --chunk pipeline too",
           r2.returncode == 2 and b"uq_phone" in r2.stderr)
 
-    # Reviewer 814 check 2: fixed inside composite UNIQUE (shop, born)
+    # fixed inside composite UNIQUE (shop, born)
     sql = ("USE `synthetic`;\nCREATE TABLE `t` (`shop` int NOT NULL, "
            "`born` date NOT NULL, UNIQUE KEY `uq_shop_born` "
            "(`shop`,`born`)) ENGINE=InnoDB;\n"
@@ -146,7 +146,7 @@ def main():
           r.returncode == 2 and b"marker on key column" in r.stderr
           and b"uq_email" in r.stderr)
 
-    # Reviewer 814 check 3: plain KEY passes with fixed
+    # plain KEY passes with fixed
     sql = ("USE `synthetic`;\nCREATE TABLE `t` (`id` int NOT NULL, "
            "`phone` bigint NOT NULL, PRIMARY KEY (`id`), "
            "KEY `idx_phone` (`phone`)) ENGINE=InnoDB;\n"
@@ -172,7 +172,7 @@ def main():
           and dst.read_bytes().count(b"NULL") >= 3,
           r.stderr.decode(errors="replace"))
 
-    # Reviewer 813: CHECK referencing another field + fixed column
+    # CHECK referencing another field + fixed column
     sql = ("USE `synthetic`;\nCREATE TABLE `t` (`born` date, "
            "`hired` date, CHECK (`hired` >= `born`)) ENGINE=InnoDB;\n"
            "INSERT INTO `t` VALUES ('1990-01-01','2020-01-01');\n")
@@ -188,7 +188,7 @@ def main():
     check("CHECK over fixed passes with named check-ok",
           r.returncode == 0, r.stderr.decode(errors="replace"))
 
-    # FK child null: receipt says relationship-removed (reviewer 813)
+    # FK child null: receipt says relationship-removed
     sql = ("USE `synthetic`;\n"
            "CREATE TABLE `p` (`id` bigint NOT NULL, PRIMARY KEY (`id`)) "
            "ENGINE=InnoDB;\n"
@@ -205,7 +205,7 @@ def main():
           and b"fk_child_null=relationship-removed" in r.stderr,
           r.stderr.decode(errors="replace"))
 
-    # independent Python HMAC fake (reviewer 813): domain for explicit
+    # independent Python HMAC fake: domain for explicit
     # link=email under --namespace synthetic is ns:9:synthetic:email
     sql = ("USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
            "`email` varchar(50) COLLATE utf8mb4_general_ci) "
@@ -227,7 +227,7 @@ def main():
     check("receipt labels unaudited crypto experimental",
           b"unaudited" in r.stderr and b"not production-safe" in r.stderr)
 
-    # help text carries reviewer 814 limits
+    # help text carries stated limits
     r = run([])
     check("help: leak limits + leak-ok warning + crypto label",
           b"rose1985" in r.stderr and b"please mark as paid" in r.stderr

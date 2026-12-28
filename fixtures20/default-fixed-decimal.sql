@@ -1,0 +1,3 @@
+USE `synthetic`;
+CREATE TABLE `t` (`c` decimal(10,2) DEFAULT 1.50) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO `t` VALUES (123456.25);

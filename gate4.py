@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v4 gate (reviewer seq 756 / reviewer seq 762).
+"""blood-mask v4 gate.
 
 Synthetic data only. Checks: spill privacy (0700 work dir /
 0600 files observed live, killed run leaves private stale dir,
@@ -91,7 +91,7 @@ def main():
         return 2
     sentinel = b"sentinel-do-not-touch"
 
-    # ---------- CHECK constraints (reviewer 762) ----------
+    # ---------- CHECK constraints ----------
     check_sql = """USE `synthetic`;
 CREATE TABLE `t` (`id` int, `phone` varchar(50) COLLATE utf8mb4_general_ci, CONSTRAINT `c1` CHECK (`phone` REGEXP '^08[0-9]+$')) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 INSERT INTO `t` VALUES (1,'08123456789');
@@ -136,7 +136,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     check("check: CHECK on marker column refuses",
           r.returncode != 0 and not dst.exists())
 
-    # ---------- fake length / alphabet (reviewer 762) ----------
+    # ---------- fake length / alphabet ----------
     def short_case(name, decl, action, row="(1,NULL)"):
         sql = (f"USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
                f"`code` {decl}) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n"
@@ -174,7 +174,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     check("fake: mask on enum refuses at CREATE (non-text, body literal)",
           r.returncode != 0 and not dst.exists())
 
-    # ---------- disk budget (reviewer 756) ----------
+    # ---------- disk budget ----------
     src = write("budget.sql", SMALL_SQL)
     polp = write("budget.sql.policy", SMALL_POL)
     dst = OUT / "budget.out.sql"
@@ -253,7 +253,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     check("disk: output in missing directory refuses, nothing left",
           r.returncode != 0 and not leftovers(OUT))
 
-    # ---------- spill privacy live + killed run (reviewer 756) ----------
+    # ---------- spill privacy live + killed run ----------
     n = 500000
     rows = ",".join(f"({i},'user{i}@example.test')" for i in range(n))
     big_sql = SMALL_SQL.replace(
@@ -309,7 +309,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
     check("privacy: no leftovers after manual stale cleanup",
           not leftovers(OUT))
 
-    # ---------- Bloom candidates exact-verified (reviewer 756) ----------
+    # ---------- Bloom candidates exact-verified ----------
     n2 = 80000
     rows = ",".join(f"({i},'user{i}@example.test')" for i in range(n2))
     spill_sql = SMALL_SQL.replace(
@@ -324,7 +324,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           r.returncode == 0 and not leftovers(OUT),
           r.stderr.decode().strip().splitlines()[-1] if r.stderr else "")
 
-    # ---------- 16 MiB literal RSS (reviewer 756) ----------
+    # ---------- 16 MiB literal RSS ----------
     body = "a" * (16 * 1024 * 1024)
     lit_sql = ("USE `synthetic`;\nCREATE TABLE `t` (`id` int, "
                "`body` longtext COLLATE utf8mb4_general_ci) "
@@ -356,7 +356,7 @@ INSERT INTO `t` VALUES (1,'zed@example.test',42);
           and not leftovers(OUT),
           f"rss={rss:.1f}MiB wall={time.time()-t0:.2f}s")
 
-    # ---------- strict-mode oracle dump for reviewer (762) ----------
+    # ---------- strict-mode oracle dump for reviewer ----------
     oracle_sql = """/*!40101 SET @OLD_SQL_MODE=@@SQL_MODE, SQL_MODE='NO_AUTO_VALUE_ON_ZERO' */;
 USE `synthetic`;
 CREATE TABLE `accounts` (`id` int NOT NULL, `email` varchar(255) COLLATE utf8mb4_general_ci, `phone` varchar(31) COLLATE utf8mb4_general_ci, `code` varchar(31) COLLATE utf8mb4_general_ci, `status` varchar(10), `joined` date, `doc` json, `note` text COLLATE utf8mb4_general_ci, `age` int, PRIMARY KEY (`id`), UNIQUE KEY `uq_email` (`email`), UNIQUE KEY `uq_code` (`code`), CHECK (`age` >= 0)) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

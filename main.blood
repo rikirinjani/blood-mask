@@ -1,6 +1,68 @@
 namespace mask
 
-// blood-mask v19 (Blood 0.0.22): lossless mysqldump parser + masking.
+// blood-mask v20.3 (Blood 0.0.22): lossless mysqldump parser + masking.
+// v20.3:
+// snapshot trigger/view bodies created in latin1 may
+// carry raw latin1 bytes (e.g. 0xE9 in a string): the
+// outside-INSERT UTF-8 rule exempts only a CREATE
+// TRIGGER/VIEW definition (conditional definition
+// fragment, or plain CREATE TRIGGER/VIEW statement)
+// while character_set_client is latin1 in snapshot
+// mode. The body is named/skipped, never emitted.
+// Everything else -- other statements, other
+// fragments, results-only latin1, no surrounding
+// SET -- still refuses.
+// v20.2:
+// snapshot mode accepts the trigger/view surrounding
+// SET character_set_client/results = latin1 again
+// (the charset the object was created in, whatever
+// the dump file charset), remembers it, and refuses
+// an INSERT before it is set back; SET NAMES latin1
+// still refuses in snapshot. Decoded hex needles
+// cover every text type and CHARACTER SET binary
+// text (null/fixed varchar 0x.. included), and a
+// kept hex literal in a text column is also searched
+// latin1/cp1252-transcoded to UTF-8. Everything
+// outside INSERT values must be valid UTF-8 (raw
+// latin1 in a DEFAULT/COMMENT/ENUM/table comment/
+// SQL comment refuses).
+// v20.1: a dump
+// file written in latin1 is refused again -- SET NAMES
+// latin1 [COLLATE ...] and CHARACTER_SET_CLIENT=latin1
+// are not accepted (the file bytes are then not UTF-8
+// and leak search cannot see 0x80-0x9F originals in
+// kept JSON-escaped copies); dump again with
+// --default-character-set=utf8mb4. A protected
+// (mask/marker/null/fixed) value in a non-binary
+// column that is not valid UTF-8 refuses naming the
+// column, exact included; binary columns/types keep
+// their own byte rule. A utf8mb4 column with no
+// COLLATE in a latin1 table refuses saying its
+// collation is not stated, not "unsupported latin1".
+// v20: (1) latin1 accepted
+// only with latin1_swedish_ci (explicit, or implicit as
+// the latin1 default collation when no collation is
+// declared), normalised in class 1 (PAD SPACE _ci:
+// printable-ASCII lower-case + strip trailing spaces).
+// Every other latin1 collation (latin1_general_ci,
+// latin1_bin, latin1_danish_ci, ...) still refuses in
+// mask/values modes and is unsupported_charset in
+// snapshot mode. Non-ASCII values under the _ci class
+// still refuse unless the policy says exact: swedish
+// folds y=ü, ä=æ, d=ð and friends on the server, which
+// class 1 never models. (2) DEFAULT cause fix: on a
+// non-keep column (mask/marker/null/fixed) only
+// DEFAULT NULL and DEFAULT '' (plain empty string)
+// pass; every other DEFAULT value refuses naming the
+// column -- numbers (unquoted/negative/decimal/0x),
+// b''/x''/_latin1''/N''/('') spellings, TRUE/FALSE,
+// CURRENT_TIMESTAMP, expressions, non-empty strings.
+// Keep columns are unaffected, keep-meta still covers
+// enum/set members and COMMENT only (never a DEFAULT),
+// and DEFAULT CHARSET table options, a column named
+// `default`, a COMMENT string mentioning DEFAULT, and
+// ON DELETE/UPDATE SET DEFAULT do not trigger the rule.
+// HMAC prefix stays blood-mask/v6.
 // v19 (external review): (1) a short original in quoted
 // text inside valid JSON no longer leaks -- a decoded
 // JSON string entry carrying a single quote now gets the
@@ -190,7 +252,7 @@ namespace mask
 // leak refusals name the source disposition. A value that is
 // an original of several source columns is never scoped-
 // suppressed. HMAC prefix stays blood-mask/v6: fakes join.
-// v10 (reviewer seq 849): decoded kept-value leak search. A kept
+// v10: decoded kept-value leak search. A kept
 // INSERT value whose literal form transforms its bytes (mixed
 // SQL escaping, X'..'/B'..', unsigned 0x../0b..) is decoded with
 // the --values decoder (decode_string_token) and searched, in
@@ -208,7 +270,7 @@ namespace mask
 // require-inside-a-kept-value. Memory stays bounded by the same
 // caps (token, AC 256 KiB per set, adaptive Bloom, uncapped).
 // HMAC prefix stays blood-mask/v6: v6-v10 fakes join.
-// v9 (reviewer seq 830 / reviewer seq 832, source run by both): leak
+// v9: leak
 // search stages canonical escaped forms of each whole original
 // (SQL backslash, doubled quotes, JSON, JSON-in-SQL) and the
 // trimmed normalised form for pad-space _ci, so an escaped or
@@ -224,7 +286,7 @@ namespace mask
 // at CREATE TABLE (fakes share the m- prefix); --chunk/--split
 // output is written 0600 like normal mode. HMAC prefix stays
 // blood-mask/v6: v6-v9 fakes join.
-// v8 (reviewer seq 813 / reviewer seq 814): fixed:/marker refuse at CREATE
+// v8: fixed:/marker refuse at CREATE
 // TABLE on any PRIMARY/UNIQUE key column (inline, table-level,
 // composite, serial) naming the key -- one constant for every row
 // cannot load past row 2 (error 1062, even UNIQUE_CHECKS=0);
@@ -234,7 +296,7 @@ namespace mask
 // HMAC-SHA256 checked against RFC 4231 vectors; Blood std.crypto
 // is unaudited upstream, so this is experimental, not production-
 // safe. HMAC prefix stays blood-mask/v6: v6/v7/v8 fakes join.
-// v7 (reviewer seq 804 / reviewer seq 803): memory measured per phase
+// v7: memory measured per phase
 // (the v6 78.9 MiB was a cumulative child-RSS artifact; isolated
 // 1M phones peak ~15 MiB, and the short-needle AC batch rescan
 // was the real quadratic cost -- short needles now dedup, stage
@@ -253,8 +315,8 @@ namespace mask
 // unless the policy says keep-meta. Collation migration is a
 // receipt-compare step: norm classes are printed, migrating
 // collation can merge/split groups, joins are not guaranteed.
-// v6 (reviewer seq 788 / reviewer seq 791): fake encoding is now
-// v6 (reviewer seq 788 / reviewer seq 791): fake encoding is now
+// v6: fake encoding is now
+// v6: fake encoding is now
 // m-<base36> (len=15 carries 67 bits, not 32, so a million
 // distinct phones in varchar(15) finish instead of colliding);
 // the collation class leaves the HMAC message (same normalised
@@ -266,7 +328,7 @@ namespace mask
 // pass (masked defaults/enums still refuse); GTID_PURGED
 // refusal names --set-gtid-purged=OFF. Fake format changed from
 // v5, so v5/v6 pseudonyms do not join.
-// v5 (reviewer seq 776 / reviewer seq 778): server gate passed on MariaDB
+// v5: server gate passed on MariaDB
 // 10.11 + MySQL 8.0.46; ordinary-dump refusals fixed (0900_ai_ci
 // lower-case-only norm, MariaDB longtext+json_valid JSON columns,
 // per-link-group fake length for varchar(15/20) phones, real
@@ -276,7 +338,7 @@ namespace mask
 // across columns/datasets); the HMAC message carries the link
 // domain and normalisation version. Key may come from a
 // private --key-file (0600) instead of the environment.
-// v4 (reviewer seq 756 / reviewer seq 762): private 0700 work directory +
+// v4: private 0700 work directory +
 // 0600 spill/temp files, explicit disk budget (live cap)
 // with estimate and observed-peak reporting, CHECK-constraint and
 // too-short-column refusal at CREATE TABLE time, and fewer copies
@@ -284,7 +346,7 @@ namespace mask
 // (then masked-<24 lowercase hex> = 31 chars, 96 bits; JSON 33;
 // MARKER 6 / JSON 8) so cross-dump joins under one key keep
 // working; columns that cannot hold the fake refuse instead of
-// truncating on load (reviewer 762: non-strict load cuts silently).
+// truncating on load.
 // Normal mode is streaming/bounded (see the streaming section near
 // the end): fixed buffers, a token cap, disk spill for distinct /
 // needle / collision records, temp-file output renamed only on
@@ -439,7 +501,7 @@ fn lex(data: [u8], mut kinds: Vec<u64>, mut starts: Vec<u64>,
             kind = T_WORD
             // Prefixed literal: _charset'...', _binary'...', N'..',
             // X'..', B'..'. A charset introducer may have whitespace
-            // before the quote (_binary 'x', reviewer seq 721 oracle).
+            // before the quote (_binary 'x', review oracle).
             let qi = i
             if data[s] == 95 {
                 while qi < n && is_ws(data[qi]) { qi += 1 }
@@ -688,7 +750,7 @@ fn count_quoted(data: [u8], s: u64, e: u64) -> (bool, u64) {
     (true, count)
 }
 
-// Session SQL_MODE (round 2, reviewer seq 709): only the exact forms
+// Session SQL_MODE (round 2, review): only the exact forms
 // mysqldump emits are accepted -- saving @@SQL_MODE, setting
 // 'NO_AUTO_VALUE_ON_ZERO' (or ''), and restoring @OLD_SQL_MODE. Any
 // other SQL_MODE mention (plain SET, SESSION/GLOBAL, or inside an
@@ -1332,6 +1394,17 @@ fn validate(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let i: u64 = 0
     while true {
         let first = next_m(kinds, i, nt)
+        // v20.2: trivia outside statements (SQL
+        // comments) must be valid UTF-8 too
+        let trivia_end = if first < nt { first }
+                         else { nt }
+        let bad_trivia = outside_utf8_bad(
+            data, kinds, starts, ends, i,
+            trivia_end, false)
+        if bad_trivia < trivia_end {
+            return (false, starts[bad_trivia],
+                    outside_utf8_msg())
+        }
         if first >= nt { break } // trailing trivia only
         if word_is(data, kinds, starts, ends, first, "DELIMITER") {
             // directive: rest of the line is the new delimiter
@@ -1628,7 +1701,7 @@ fn decode_hex_number(raw: [u8]) -> Vec<u8> {
 }
 
 // Decoded form of one kept INSERT value, for the v10 leak
-// search (reviewer seq 849). vkind: 0 string/prefixed literal,
+// search. vkind: 0 string/prefixed literal,
 // 1 number (sign included), other kinds never transform.
 // Returns (status, bytes): 0 = plain, decoded bytes already
 // stand contiguous in the raw output, nothing to spill;
@@ -1719,9 +1792,9 @@ struct Col {
     not_null: bool, unsigned: bool, scale: u64
     // norm: 0 unsupported/unknown, 1 _ci pad-space, 2 _bin raw,
     // 3 _ci nopad (lower-case only), 4 0900_ai_ci (lower-case
-    // only, NO PAD; reviewer seq 778 measured on MySQL 8.0.46),
+    // only, NO PAD; review measured on MySQL 8.0.46),
     // 5 JSON exact text, 6 policy exact-bytes opt-in (5/6 are
-    // raw like 2 but a different link domain class, reviewer 776)
+    // raw like 2 but a different link domain class)
 }
 struct Tbl { db: str, name: str, alive: bool, rows: u64 }
 struct Pol {
@@ -1742,9 +1815,9 @@ struct Pol {
     // too_short: replaced values the leak search could not
     // search (<4 bytes or a bare SQL keyword), per column
     // exact: user opted into exact-bytes normalisation for this
-    // column (reviewer seq 721), bypassing collation folding/refusal
+    // column, bypassing collation folding/refusal
     // check_ok: user accepts that a CHECK constraint naming this
-    // column may reject the fake on load (reviewer seq 762); without
+    // column may reject the fake on load; without
     // it such a CHECK refuses at CREATE TABLE time
 }
 struct Ctx {
@@ -1780,6 +1853,11 @@ struct Ctx {
     // OLD=NEW) renames a database in --values/--snapshot
     // output only; internal names and policy are untouched.
     snapshot: bool, snap_lines: Vec<str>, fk_grp: Vec<u64>,
+    // v20.2: snapshot trigger/view surrounding SET
+    // character_set_client/results = latin1 state;
+    // an INSERT while either is on refuses
+    snap_cs_client_latin1: bool,
+    snap_cs_results_latin1: bool,
     // !skip lines already emitted (db/name/reason hex key):
     // a view appears as stand-in and final definition and
     // must be named once in the snapshot stream
@@ -1800,14 +1878,14 @@ fn map_db_out(ctx: Ctx, db: str) -> str {
 
 // Policy file: one disposition per line, fully qualified and
 // backtick-quoted so dots/backticks inside identifiers cannot be
-// mis-split (reviewer seq 709):
+// mis-split:
 //   `db`.`table`.`column` keep [leak-ok | leak-ok=`db`.`t`.`c` ...]
 //   `db`.`table`.`column` mask [link=DOMAIN] [len=15..31]
 //                               [exact] [check-ok] [keep-meta]
 //   `db`.`table`.`column` marker [check-ok] [keep-meta]
 //   `db`.`table`.`column` null [check-ok] [keep-meta]
 //   `db`.`table`.`column` fixed:VALUE [check-ok] [keep-meta]
-// null/fixed are the date/number dispositions (reviewer seq 803):
+// null/fixed are the date/number dispositions:
 // type and NOT NULL are checked against the CREATE TABLE, the
 // fixed value is validated for the column type, NULL stays
 // NULL under fixed, and every replaced original still enters
@@ -1828,10 +1906,9 @@ fn map_db_out(ctx: Ctx, db: str) -> str {
 // under the same key); a bare DOMAIN word is the pre-v5 spelling
 // of link=DOMAIN. With no domain the fully qualified column is
 // its own domain, so unrelated columns/datasets never correlate
-// by accident (reviewer seq 776; pre-v5 default was the column name).
-// len= sets the fake length for the whole link group (reviewer 778:
-// varchar(20) phones cannot hold the default 31-char fake);
-// the fake is m- + (len-2) base36 digits (reviewer 791), so len=15
+// by accident.
+// len= sets the fake length for the whole link group phones cannot hold the default 31-char fake);
+// the fake is m- + (len-2) base36 digits, so len=15
 // carries 67 bits and len=31 about 150;
 // every column in one domain must agree on len and, once the
 // schema is known, on normalisation class.
@@ -2052,7 +2129,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
                 len_seen = true
                 fake_len = parse_u64_text(w[4..wb.len()].clone())
                 // m- + 13..29 base36 digits = 67..150 bits
-                // (v6, reviewer 791: v5 len=15 was 32 bits and a
+                // (v6: v5 len=15 was 32 bits and a
                 // normal phone table collided); the exact
                 // collision check still refuses on any collision
                 if fake_len < 15 || fake_len > 31
@@ -2141,7 +2218,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
             domain.push(":")
             domain.push(parts[2].clone())
         }
-        // one link group, one fake length (reviewer 778)
+        // one link group, one fake length
         for k in 0..pols.len() {
             if pols[k].action == 1 && action == 1
                 && pols[k].domain == domain
@@ -2192,8 +2269,7 @@ fn parse_policy(text: Vec<u8>) -> (bool, str, Vec<Pol>) {
     (true, "", pols)
 }
 
-// Scope every link domain to a dataset namespace (reviewer seq
-// 788): without it, the default qualified-column domain
+// Scope every link domain to a dataset namespace : without it, the default qualified-column domain
 // correlates unrelated databases that share schema names
 // under the same key. --namespace NAME makes the effective
 // domain ns:<len>:<NAME>:<domain> for default and explicit
@@ -2226,7 +2302,7 @@ fn normalised(data: [u8], s: u64, e: u64) -> str {
 // SET allowlist for values/mask mode: only the session forms
 // mysqldump's header/footer emit. Anything else (SESSION/GLOBAL
 // variables, NAMES gbk, arbitrary assignments) refuses, because
-// session state changes how later literals are read (reviewer 709).
+// session state changes how later literals are read.
 fn set_allowed(norm: str) -> bool {
     // norm is normalised "SET..." text; split assignments on commas
     // (allowed literals contain no commas)
@@ -2259,7 +2335,13 @@ fn set_allowed(norm: str) -> bool {
         "NAMESUTF8MB4COLLATEUTF8MB4_GENERAL_CI",
         "NAMESUTF8MB4COLLATEUTF8MB4_BIN",
         "NAMESUTF8COLLATEUTF8_GENERAL_CI", "NAMESUTF8COLLATEUTF8_BIN",
-        // real mysqldump table prologue/epilogue (reviewer seq 778):
+        // v20.1: SET NAMES latin1 [COLLATE ...] is NOT
+        // accepted: the file itself is then latin1 bytes,
+        // not UTF-8, and leak search misses 0x80-0x9F
+        // originals. Latin1 tables in a
+        // utf8mb4 dump are fine; re-dump latin1 files
+        // with --default-character-set=utf8mb4.
+        // real mysqldump table prologue/epilogue:
         // saved client charset around each CREATE TABLE; these set
         // the charset DDL is read in, never literal lexing
         "@SAVED_CS_CLIENT=@@CHARACTER_SET_CLIENT",
@@ -2300,6 +2382,35 @@ fn set_allowed(norm: str) -> bool {
     true
 }
 
+// True for a normalised SET naming latin1 as the client
+// charset (SET NAMES latin1 [COLLATE x],
+// CHARACTER_SET_CLIENT=latin1): the dump file bytes are
+// then latin1, not UTF-8 (v20.1 refusal with way out).
+fn latin1_client_set(norm: str) -> bool {
+    let b = std.bytes.of_str(norm)
+    let start: u64 = 3
+    let i: u64 = 3
+    while i <= b.len() {
+        if i == b.len() || b[i] == 44 {
+            let part = norm[start..i].clone()
+            if part == "NAMESLATIN1"
+                || part.starts_with("NAMESLATIN1COLLATE")
+                || part == "CHARACTER_SET_CLIENT=LATIN1"
+                || part == "CHARACTER_SET_CLIENT='LATIN1'"
+                || part == "CHARACTER_SET_RESULTS=LATIN1" {
+                return true
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+    false
+}
+
+fn latin1_client_msg() -> str {
+    "latin1 dump file (closed; SET NAMES latin1 / CHARACTER_SET_CLIENT=latin1 means the file bytes are not UTF-8 and originals can leak unseen; dump again with --default-character-set=utf8mb4 -- latin1 tables in a utf8mb4 dump are fine)"
+}
+
 // Inner text of a /*!digits ... */ token, normalised.
 fn cond_inner_norm(data: [u8], s: u64, e: u64) -> str {
     let p = if is_maria_cond(data, s, e) { s + 4 } else { s + 3 }
@@ -2309,8 +2420,7 @@ fn cond_inner_norm(data: [u8], s: u64, e: u64) -> str {
 
 // A conditional comment is allowed in values/mask mode only as an
 // allowlisted SET or ALTER TABLE ... DISABLE/ENABLE KEYS. Views,
-// routines, DEFINER fragments and bare literals refuse (reviewer 708:
-// originals sit in view conditions and routine bodies).
+// routines, DEFINER fragments and bare literals refuse.
 fn cond_allowed(data: [u8], s: u64, e: u64) -> bool {
     if is_allowed_maria_cond(data, s, e) { return true }
     if is_maria_cond(data, s, e) { return false }
@@ -2360,6 +2470,12 @@ fn snapshot_set_assignment(part: str) -> bool {
             && part.len() > pre.len() {
             let cs = lower_str(part[pre.len()..part.len()]
                                    .clone())
+            // v20.2: latin1 here is the charset a
+            // trigger/view was created in, written
+            // around its body whatever the dump file
+            // charset; state is remembered in Ctx and
+            // an INSERT before restore refuses. SET
+            // NAMES latin1 never reaches here.
             return cs == "utf8mb4" || cs == "utf8"
                 || cs == "utf8mb3" || cs == "latin1"
                 || cs == "ascii" || cs == "binary"
@@ -2449,6 +2565,121 @@ fn snapshot_set_allowed(norm: str) -> bool {
         i += 1
     }
     !in_quote
+}
+
+
+// v20.2: remember snapshot surrounding-SET latin1
+// client/results state from one normalised SET
+// statement/fragment. Restore forms and any other
+// modelled charset clear it. Only called in
+// snapshot mode; SET NAMES latin1 is not an
+// assignment here and still refuses elsewhere.
+fn snapshot_latin1_state(norm: str, mut ctx: Ctx) {
+    let b = std.bytes.of_str(norm)
+    if b.len() < 4 || norm[0..3].clone() != "SET" {
+        return
+    }
+    let start: u64 = 3
+    let i: u64 = 3
+    let in_quote = false
+    let quote: u8 = 0
+    while i <= b.len() {
+        if i < b.len() && (b[i] == 39 || b[i] == 34) {
+            if !in_quote {
+                in_quote = true
+                quote = b[i]
+            } else if b[i] == quote {
+                in_quote = false
+            }
+        }
+        if i == b.len() || (b[i] == 44 && !in_quote) {
+            let part = norm[start..i].clone()
+            if part == "CHARACTER_SET_CLIENT=LATIN1"
+                || part == "CHARACTER_SET_CLIENT='LATIN1'" {
+                ctx.snap_cs_client_latin1 = true
+            } else if part.starts_with(
+                    "CHARACTER_SET_CLIENT=") {
+                ctx.snap_cs_client_latin1 = false
+            }
+            if part == "CHARACTER_SET_RESULTS=LATIN1"
+                || part == "CHARACTER_SET_RESULTS='LATIN1'" {
+                ctx.snap_cs_results_latin1 = true
+            } else if part.starts_with(
+                    "CHARACTER_SET_RESULTS=") {
+                ctx.snap_cs_results_latin1 = false
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+}
+
+fn snap_latin1_insert_msg() -> str {
+    "INSERT while snapshot character_set_client/results is latin1 (closed; the trigger/view surrounding SET was not set back -- restore it before INSERT, or dump again with --default-character-set=utf8mb4)"
+}
+
+// v20.2: everything outside INSERT values must be
+// valid UTF-8. Token-wise check (tokens cover the
+// statement contiguously); string/prefixed tokens
+// are skipped only for INSERT, where they are
+// values judged per column (binary exempt).
+// Returns the offending token index, or b if clean.
+fn outside_utf8_bad(data: [u8], kinds: Vec<u64>,
+                    starts: Vec<u64>, ends: Vec<u64>,
+                    a: u64, b: u64,
+                    skip_strings: bool) -> u64 {
+    for t in a..b {
+        if skip_strings
+            && (kinds[t] == T_STRING
+                || kinds[t] == T_PREFIXED) {
+            continue
+        }
+        if !valid_utf8(data[starts[t]..ends[t]]) {
+            return t
+        }
+    }
+    b
+}
+
+fn outside_utf8_msg() -> str {
+    "not valid UTF-8 outside INSERT values (closed; raw latin1 in DDL/comment/ENUM/DEFAULT -- dump again with --default-character-set=utf8mb4)"
+}
+
+// v20.3: the one exemption to the rule above. A
+// trigger/view created while character_set_client
+// was latin1 has its body dumped in latin1 bytes
+// under the surrounding SET, accents included
+// (0xE9). Snapshot mode names and skips the object
+// and emits nothing of the body, so those bytes
+// cannot leak into the stream. Tight on purpose:
+// snapshot only, client (not results) latin1 only,
+// and only the definition itself -- a conditional
+// VIEW/TRIGGER definition fragment (kind 5/6), or
+// a plain CREATE VIEW/TRIGGER statement from its
+// CREATE token on. Pending CREATE/DEFINER, DROP
+// and SET fragments, CREATE TABLE and every other
+// statement keep refusing.
+fn snap_latin1_body_exempt(data: [u8], kinds: Vec<u64>,
+                           starts: Vec<u64>,
+                           ends: Vec<u64>, b: u64,
+                           first: u64, t: u64,
+                           ctx: Ctx) -> bool {
+    if !ctx.snapshot || !ctx.snap_cs_client_latin1 {
+        return false
+    }
+    if kinds[t] == T_COND {
+        let (kind, _fdb, _fname) = cond_snapshot_fragment(
+            data, starts[t], ends[t])
+        return kind == 5 || kind == 6
+    }
+    if t < first { return false }
+    if !word_is(data, kinds, starts, ends, first,
+                "CREATE") {
+        return false
+    }
+    let obj = object_keyword(data, kinds, starts, ends,
+                             first, b)
+    obj == "VIEW" || obj == "TRIGGER"
 }
 
 // Inner-text cursor helpers for one /*!digits ... */ token,
@@ -2811,16 +3042,44 @@ fn lower_str(s: str) -> str {
 }
 
 // Character sets whose bytes cannot hide a 0x5c trail byte that
-// would change escape parsing on the server (reviewer 708: big5/gbk/
-// sjis refuse). utf8 is MySQL's utf8mb3 alias.
+// would change escape parsing on the server. utf8 is MySQL's utf8mb3 alias.
 fn charset_ok(cs: str) -> bool {
+    // v20: latin1 joins the modelled charsets, but only
+    // paired with latin1_swedish_ci (latin1_pair_ok below
+    // refuses every other latin1 collation, and a latin1
+    // collation on a non-latin1 charset). A latin1
+    // declaration with no collation reads as the server
+    // default latin1_swedish_ci, unambiguous on MySQL
+    // and MariaDB alike (unlike utf8mb4's default).
     cs == "utf8mb4" || cs == "utf8" || cs == "ascii" || cs == "binary"
+        || cs == "latin1"
+}
+
+// True for a latin1_* collation other than the one
+// modelled collation, latin1_swedish_ci (v20).
+fn latin1_coll_bad(coll: str) -> bool {
+    coll.starts_with("latin1_") && coll != "latin1_swedish_ci"
+}
+
+// A charset/collation pair is modelled when neither side
+// names an unmodelled latin1 collation and the pair is
+// not cross-charset (latin1 charset with a utf8mb4
+// collation, or latin1_swedish_ci on a utf8mb4 charset:
+// the server refuses those pairings, so we do too).
+// "" on either side is absence, not a mismatch: latin1
+// with no collation is implicit latin1_swedish_ci.
+fn latin1_pair_ok(cs: str, coll: str) -> bool {
+    if latin1_coll_bad(coll.clone()) { return false }
+    if cs == "latin1" && coll != ""
+        && coll != "latin1_swedish_ci" { return false }
+    if coll == "latin1_swedish_ci" && cs != ""
+        && cs != "latin1" { return false }
+    true
 }
 
 // Normalisation class for a collation, or 0 = unsupported (refuse
 // to mask under it rather than approximate). Short tested list
-// (reviewer seq 721, MariaDB 10.11 measured over 1-2 char printable
-// ASCII strings): class 1 = PAD SPACE _ci (lower-case + strip
+//: class 1 = PAD SPACE _ci (lower-case + strip
 // trailing spaces): general_ci, unicode_ci, unicode_520_ci,
 // uca1400_ai_ci. Class 3 = general_nopad_ci (lower-case only, no
 // trailing-space stripping). Class 2 = _bin raw bytes. Anything
@@ -2829,14 +3088,20 @@ fn charset_ok(cs: str) -> bool {
 // Classes 1/3 additionally require printable ASCII values
 // (0x20..0x7e): outside ASCII the server folds accents etc. in
 // ways we never model, and control characters are ignored by
-// some of these collations (reviewer measured), so both refuse.
+// some of these collations, so both refuse.
 fn coll_norm(coll: str) -> u64 {
     if coll == "utf8mb4_general_ci" || coll == "utf8_general_ci"
         || coll == "utf8mb4_unicode_ci" || coll == "utf8_unicode_ci"
         || coll == "utf8mb4_unicode_520_ci"
         || coll == "utf8_unicode_520_ci"
         || coll == "utf8mb4_uca1400_ai_ci"
-        || coll == "utf8_uca1400_ai_ci" {
+        || coll == "utf8_uca1400_ai_ci"
+        || coll == "latin1_swedish_ci" {
+        // v20: latin1_swedish_ci is class 1 like
+        // general_ci. Its non-ASCII folds (y=ü, ä=æ,
+        // d=ð) are never modelled: class 1/3/4 values
+        // must be printable ASCII, so those originals
+        // refuse unless the policy says exact.
         return 1
     }
     if coll == "utf8mb4_general_nopad_ci"
@@ -2845,7 +3110,7 @@ fn coll_norm(coll: str) -> u64 {
     }
     if coll == "utf8mb4_0900_ai_ci" {
         // MySQL 8 default, NO PAD: lower-case only, trailing
-        // spaces kept. Reviewer seq 778 measured exactly this rule
+        // spaces kept. Review measured exactly this rule
         // on MySQL 8.0.46 (14,091 = 14,091 groups over 36,120
         // printable-ASCII strings; lower+strip was wrong).
         // Printable ASCII only, like classes 1/3: accents and
@@ -2865,11 +3130,13 @@ fn coll_charset_ok(coll: str) -> bool {
     charset_ok(cs)
 }
 
-// Snapshot-only charset allowance (Delta v5): a utf8mb3 or
-// latin1 table is named and skipped by Delta, not refused
-// here, because nothing is loaded from a snapshot stream.
-// Mask/values modes keep refusing: masking under those
-// charsets is not modelled. Other charsets (gbk, sjis, ...)
+// Snapshot-only charset allowance (Delta v5): a utf8mb3
+// table, or a latin1 table under a collation other than
+// latin1_swedish_ci, is named and skipped by Delta, not
+// refused here, because nothing is loaded from a snapshot
+// stream. Mask/values modes keep refusing those.
+// latin1_swedish_ci (v20) is modelled in every mode and
+// is not skipped. Other charsets (gbk, sjis, ...)
 // still refuse everywhere.
 fn snapshot_charset_ok(cs: str) -> bool {
     charset_ok(cs.clone()) || cs == "utf8mb3" || cs == "latin1"
@@ -2890,6 +3157,20 @@ fn snapshot_coll_ok(coll: str) -> bool {
 fn charset_unmodelled(cs: str, coll: str) -> bool {
     (cs != "" && !charset_ok(cs.clone()))
         || (coll != "" && !coll_charset_ok(coll.clone()))
+        || !latin1_pair_ok(cs.clone(), coll.clone())
+}
+
+// One CHARSET/COLLATE declaration on its own (the pairing
+// is judged at table/column/database level): a latin1
+// charset declaration alone is the implicit-swedish
+// form, a non-swedish latin1 collation is unmodelled.
+fn cs_decl_unmodelled(cs: str) -> bool {
+    cs != "" && !charset_ok(cs)
+}
+
+fn coll_decl_unmodelled(coll: str) -> bool {
+    coll != "" && (!coll_charset_ok(coll.clone())
+                   || latin1_coll_bad(coll))
 }
 
 // Any CHARSET/COLLATE value in a token range that is
@@ -2907,7 +3188,7 @@ fn stmt_charset_unmodelled(data: [u8], kinds: Vec<u64>,
             if nx < b && is_ident(kinds, nx) {
                 let coll = lower_str(ident_text(
                     data, kinds, starts, ends, nx))
-                if charset_unmodelled("", coll) { return true }
+                if coll_decl_unmodelled(coll) { return true }
             }
         } else if word_is(data, kinds, starts, ends, j,
                           "CHARSET") {
@@ -2918,7 +3199,7 @@ fn stmt_charset_unmodelled(data: [u8], kinds: Vec<u64>,
             if nx < b && is_ident(kinds, nx) {
                 let cs = lower_str(ident_text(
                     data, kinds, starts, ends, nx))
-                if charset_unmodelled(cs, "") { return true }
+                if cs_decl_unmodelled(cs) { return true }
             }
         } else if word_is(data, kinds, starts, ends, j,
                           "CHARACTER") {
@@ -2932,7 +3213,7 @@ fn stmt_charset_unmodelled(data: [u8], kinds: Vec<u64>,
                 if nx < b && is_ident(kinds, nx) {
                     let cs = lower_str(ident_text(
                         data, kinds, starts, ends, nx))
-                    if charset_unmodelled(cs, "") {
+                    if cs_decl_unmodelled(cs) {
                         return true
                     }
                 }
@@ -3030,7 +3311,7 @@ fn is_constraint_word(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 
 // Exactly CHECK (json_valid(`col`)) for the segment's own column:
 // MariaDB has no JSON type in a dump, it writes longtext with
-// this CHECK (reviewer seq 778). That exact form means "this is a
+// this CHECK. That exact form means "this is a
 // JSON column": mask with the quoted fake, and do not refuse it
 // under the general CHECK-on-masked-column rule. Any other
 // CHECK expression still refuses without check-ok.
@@ -3158,6 +3439,41 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                                   ends, a, b)
     let cs = if seg_cs != "" { seg_cs } else { table_cs.clone() }
     let coll = if seg_coll != "" { seg_coll } else { table_coll.clone() }
+    // v20: a column declaring latin1 with no collation
+    // takes the latin1 default collation, not the table's;
+    // a column declaring only COLLATE latin1_swedish_ci
+    // takes the latin1 charset the collation implies
+    if seg_cs == "latin1" && seg_coll == "" {
+        coll = "latin1_swedish_ci"
+    }
+    if seg_coll == "latin1_swedish_ci" && seg_cs == "" {
+        cs = "latin1"
+    }
+    if seg_cs == "binary" && seg_coll == "" {
+        coll = "binary"
+    }
+    // v20.1: a column stating only COLLATE <cs>_<coll>
+    // takes that charset (servers write both, hand-made
+    // dumps may not); a utf8mb4 column with no COLLATE
+    // in a latin1 table has no stated collation -- its
+    // default is server-dependent, so refuse saying so
+    // instead of blaming latin1
+    if seg_cs == "" && seg_coll != "" {
+        let cb = std.bytes.of_str(seg_coll)
+        let pre: Vec<u8> = []
+        let ci: u64 = 0
+        while ci < cb.len() && cb[ci] != 95 {
+            pre.push(cb[ci])
+            ci += 1
+        }
+        let implied = (try std.text.from_utf8(pre)).ok() ?? ""
+        if implied != "" { cs = implied }
+    }
+    if seg_cs == "utf8mb4" && seg_coll == ""
+        && table_cs == "latin1" && !ctx.snapshot {
+        return (false, starts[f],
+                "utf8mb4 column without COLLATE in a latin1 table: collation not stated (closed; state COLLATE explicitly -- the utf8mb4 default collation is server-dependent)")
+    }
     if cs != "" && !charset_ok(cs.clone())
         && !(ctx.snapshot && snapshot_charset_ok(cs.clone())) {
         return (false, starts[f],
@@ -3167,6 +3483,10 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         && !(ctx.snapshot && snapshot_coll_ok(coll.clone())) {
         return (false, starts[f],
                 "unsupported collation character set (closed)")
+    }
+    if !ctx.snapshot && !latin1_pair_ok(cs.clone(), coll.clone()) {
+        return (false, starts[f],
+                "unsupported latin1 collation (closed; only latin1_swedish_ci is modelled)")
     }
     if typ != "json" && (typ == "longtext" || typ == "text"
         || typ == "mediumtext" || typ == "tinytext"
@@ -3206,7 +3526,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // JSON columns carry utf8mb4_bin semantics in MySQL/MariaDB;
         // whole-column masking normalises on exact JSON text bytes.
         // Class 5 (not _bin 2) so a JSON column and a _bin text
-        // column cannot share a link domain by accident (reviewer 776)
+        // column cannot share a link domain by accident
         norm = 5
         if seg_coll != "" && coll_norm(seg_coll.clone()) != 2 {
             // explicit non-binary collation on a JSON column;
@@ -3229,7 +3549,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (true, 0, "")
 }
 
-// PRIMARY/UNIQUE key columns of one CREATE TABLE (reviewer seq 814):
+// PRIMARY/UNIQUE key columns of one CREATE TABLE:
 // parallel (column, key label) lists. Covers inline PRIMARY KEY /
 // UNIQUE [KEY|INDEX] [name], serial (implicit UNIQUE), and table
 // segments [CONSTRAINT name] PRIMARY KEY (cols) / UNIQUE [KEY|INDEX]
@@ -3244,7 +3564,7 @@ fn register_column(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
 // n = UNIQUE (col(n)), 18446744073709551615 = functional-index
 // expression naming the column. A masked fake shares the m-
 // prefix, so a prefix shorter than the fake can collide on
-// load (40 fakes, 25 distinct 3-char prefixes, reviewer seq 832)
+// load (40 fakes, 25 distinct 3-char prefixes, review)
 // even though full fakes are distinct; analyze_create_table
 // refuses mask there. Composite included: the other columns
 // varying is not modelled.
@@ -4802,9 +5122,9 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                         ends: Vec<u64>, a: u64, b: u64, mut ctx: Ctx)
         -> (bool, u64, str) {
     // Conditional fragments refuse. Body literals (DEFAULT/ENUM/
-    // COMMENT/partition values) refuse in mask mode (reviewer 708),
+    // COMMENT/partition values) refuse in mask mode,
     // checked at the end so a CHECK constraint is named first
-    // (reviewer 762) and an approved CHECK may keep its pattern
+    // and an approved CHECK may keep its pattern
     // literals (the leak search still catches a literal that is
     // itself a masked original).
     for t in a..b {
@@ -4875,6 +5195,16 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     }
     let (table_cs, table_coll) = scan_charset_collate(
         data, kinds, starts, ends, close + 1, b)
+    // v20: CHARSET=latin1 with no COLLATE is the implicit
+    // latin1_swedish_ci default, not the database
+    // collation; COLLATE=latin1_swedish_ci alone implies
+    // the latin1 charset
+    if table_cs == "latin1" && table_coll == "" {
+        table_coll = "latin1_swedish_ci"
+    }
+    if table_coll == "latin1_swedish_ci" && table_cs == "" {
+        table_cs = "latin1"
+    }
     // inherit database defaults (CREATE DATABASE ... COLLATE ...)
     // when the table declares neither charset nor collation
     if table_cs == "" || table_coll == "" {
@@ -4900,6 +5230,11 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
              && snapshot_coll_ok(table_coll.clone())) {
         return (false, starts[pos],
                 "unsupported table collation (closed)")
+    }
+    if !ctx.snapshot
+        && !latin1_pair_ok(table_cs.clone(), table_coll.clone()) {
+        return (false, starts[pos],
+                "unsupported latin1 collation (closed; only latin1_swedish_ci is modelled)")
     }
     ctx.tables.push(Tbl { db: db.clone(), name: tname.clone(),
                           alive: true, rows: 0 })
@@ -4972,7 +5307,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             if foundp { ctx.pols[pi].seen = true }
         }
         // fixed:/marker on a PRIMARY/UNIQUE key column refuse
-        // here, naming the key (reviewer seq 814): one constant for
+        // here, naming the key: one constant for
         // every non-NULL row fails the load at row 2 (1062) even
         // with UNIQUE_CHECKS=0, so reporting success would hand
         // back an unloadable file. Composite keys refuse too --
@@ -4985,7 +5320,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // Fake must fit the declared column, decided now, not at
         // the first non-NULL row: a too-long fake is cut silently
         // on non-strict load and distinct fakes can merge after
-        // the cut (reviewer 762). Alphabet is lowercase base36, so _ci
+        // the cut. Alphabet is lowercase base36, so _ci
         // uniqueness/folding cannot merge distinct fakes either.
         for ci in 0..cols.len() {
             let cidx = cols[ci]
@@ -5051,7 +5386,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     }
                 }
             }
-            // null / fixed: (reviewer seq 803): type + NOT NULL
+            // null / fixed:: type + NOT NULL
             // checked here, before any row is read
             if ctx.pols[pi].action == 3 {
                 if ctx.cols[cidx].not_null {
@@ -5118,7 +5453,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // CHECK constraints naming a masked/marker column refuse
         // by name unless that column's policy says check-ok: the
         // fake (masked-<hex>) will usually fail a format CHECK on
-        // load (reviewer 762, error 4025), and we do not model CHECK
+        // load, and we do not model CHECK
         // expressions. A CHECK over keep columns only passes.
         for si in 0..seg_starts.len() {
             let sa = seg_starts[si]
@@ -5157,7 +5492,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                         data, kinds, starts, ends, t, check_end,
                         seg_col.clone()) {
                     // MariaDB JSON column: quoted fake passes
-                    // json_valid by construction (reviewer 778)
+                    // json_valid by construction
                     approved_check.push(t)
                     approved_check.push(check_end)
                     t = check_end
@@ -5203,7 +5538,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         }
     }
     let fk_start = ctx.fk_child_db.len()
-    // FOREIGN KEY pairs (reviewer seq 778): the header turns
+    // FOREIGN KEY pairs: the header turns
     // FOREIGN_KEY_CHECKS off, so a masked child whose parent is
     // kept (or masked in another domain) loads silently with
     // orphans. Record every pair; validate_fks at end of dump
@@ -5309,8 +5644,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             }
         }
     }
-    // Body literals in mask mode (reviewer seq 791 kept-table
-    // gate; reviewer seq 804 metadata): a literal in a KEEP
+    // Body literals in mask mode: a literal in a KEEP
     // column's segment passes (enum/set members, DEFAULT,
     // COMMENT of a kept column -- refusing those refuses most
     // real schemas); literals inside an approved CHECK pass.
@@ -5319,11 +5653,82 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     // metadata can carry a 1-3 byte original the leak search
     // cannot search, so passing it is an explicit named
     // choice, never a default. Enum/set members on a non-keep
-    // column likewise need keep-meta; a DEFAULT on a non-keep
-    // column always refuses (it is a value, not metadata).
-    // Table/index COMMENT passes (not a masked column's
-    // metadata) but is still whole-file leak-searched.
+    // column likewise need keep-meta. A DEFAULT on a non-keep
+    // column is a value, not metadata (v20 cause fix): only
+    // DEFAULT NULL and DEFAULT '' (plain empty string, the
+    // two spellings that carry no original) pass; every
+    // other DEFAULT value refuses naming the column, and
+    // keep-meta never exempts it. Table/index COMMENT
+    // passes (not a masked column's metadata) but is still
+    // whole-file leak-searched.
     if ctx.mode == 3 {
+        // DEFAULT rule (v20): scan each non-keep column
+        // segment at paren depth 0 (enum/set member lists
+        // and CHECK expressions are parenthesised; the
+        // DEFAULT CHARSET table option stands outside the
+        // column list entirely). The segment's first token
+        // is the column name -- a column named `default`
+        // (backticked, so never a T_WORD) or bare default
+        // does not trigger -- a COMMENT string mentioning
+        // DEFAULT is a string token, never a word, and
+        // ON DELETE/UPDATE SET DEFAULT is a referential
+        // action, skipped by its preceding SET. Allowed
+        // values are exactly NULL and the plain empty
+        // string '': _latin1'', N'', ('') and "" refuse
+        // like every other spelling, deliberately -- one
+        // canonical empty form, no introducer/collation
+        // semantics to model. The refusal names the column
+        // and the way out, never the default value.
+        for si in 0..seg_starts.len() {
+            let sa = seg_starts[si]
+            let sb = seg_ends[si]
+            let f = next_m(kinds, sa, sb)
+            if f >= sb || !is_ident(kinds, f)
+                || (kinds[f] == T_WORD && is_constraint_word(
+                    data, kinds, starts, ends, f)) {
+                continue
+            }
+            let seg_name = ident_text(data, kinds, starts,
+                                      ends, f)
+            let (foundp, pi) = find_policy(
+                ctx, db.clone(), tname.clone(),
+                seg_name.clone())
+            if !foundp || ctx.pols[pi].action == 0 { continue }
+            let depth: i64 = 0
+            let t = f + 1
+            while t < sb {
+                if sym_is(data, kinds, starts, t, 40) {
+                    depth += 1
+                }
+                if sym_is(data, kinds, starts, t, 41) {
+                    depth -= 1
+                }
+                if depth == 0 && word_is(
+                        data, kinds, starts, ends, t, "DEFAULT") {
+                    let prev = prev_m(kinds, sa, t)
+                    let is_ref_action = prev < t && word_is(
+                        data, kinds, starts, ends, prev, "SET")
+                    if !is_ref_action {
+                        let v = next_m(kinds, t + 1, sb)
+                        let allowed = v < sb && (
+                            word_is(data, kinds, starts, ends,
+                                    v, "NULL")
+                            || (kinds[v] == T_STRING
+                                && ends[v] - starts[v] == 2
+                                && data[starts[v]] == 39))
+                        if !allowed {
+                            let msg = "DEFAULT on non-keep column "
+                            msg.push(col_label(
+                                db.clone(), tname.clone(),
+                                seg_name.clone()))
+                            msg.push(" (closed; only DEFAULT NULL and DEFAULT '' pass on a mask/marker/null/fixed column -- keep the column, or remove/change the DEFAULT in the dump DDL)")
+                            return (false, starts[t], msg)
+                        }
+                    }
+                }
+                t += 1
+            }
+        }
         for t in a..b {
             if kinds[t] != T_STRING && kinds[t] != T_PREFIXED {
                 continue
@@ -5388,6 +5793,18 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 continue
             }
             if seg_action == 0 { continue }
+            // v20: the allowed DEFAULT '' on a non-keep
+            // column (judged by the DEFAULT rule above) is
+            // not a body literal refusal; DEFAULT NULL has
+            // no literal. Any other DEFAULT literal already
+            // refused above naming the column.
+            if prev < t && word_is(data, kinds, starts, ends,
+                                   prev, "DEFAULT")
+                && kinds[t] == T_STRING
+                && ends[t] - starts[t] == 2
+                && data[starts[t]] == 39 {
+                continue
+            }
             // enum/set members are schema metadata: keep-meta
             // on that column lets them pass (still leak-searched)
             if seg_keep_meta
@@ -5424,7 +5841,7 @@ fn analyze_create_table(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     (true, 0, "")
 }
 
-// End-of-dump FOREIGN KEY policy check (reviewer seq 778). Both
+// End-of-dump FOREIGN KEY policy check. Both
 // sides kept, or both masked in the same link domain (same len
 // is enforced per domain), else refuse naming the pair: with
 // FOREIGN_KEY_CHECKS=0 in the header the load would not notice
@@ -5516,14 +5933,153 @@ fn needle_searchable(bytes: [u8]) -> bool {
         && text != "default"
 }
 
+// Strict UTF-8 validity (v20.1): rejects stray
+// continuation bytes (latin1 0x80-0x9F originals),
+// overlong forms, surrogates and > U+10FFFF.
+fn valid_utf8(bytes: [u8]) -> bool {
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        if b < 128 { i += 1; continue }
+        let need: u64 = 0
+        let lo: u8 = 128
+        let hi: u8 = 191
+        if b >= 194 && b <= 223 {
+            need = 1
+        } else if b == 224 {
+            need = 2
+            lo = 160
+        } else if b >= 225 && b <= 236 {
+            need = 2
+        } else if b == 237 {
+            need = 2
+            hi = 159
+        } else if b >= 238 && b <= 239 {
+            need = 2
+        } else if b == 240 {
+            need = 3
+            lo = 144
+        } else if b >= 241 && b <= 243 {
+            need = 3
+        } else if b == 244 {
+            need = 3
+            hi = 143
+        } else {
+            return false
+        }
+        if i + need >= bytes.len() { return false }
+        if bytes[i + 1] < lo || bytes[i + 1] > hi {
+            return false
+        }
+        for k in 2..need + 1 {
+            if bytes[i + k] < 128 || bytes[i + k] > 191 {
+                return false
+            }
+        }
+        i += need + 1
+    }
+    true
+}
+
 fn is_binary_type(typ: str) -> bool {
     typ == "binary" || typ == "varbinary" || typ == "blob"
         || typ == "tinyblob" || typ == "mediumblob"
         || typ == "longblob"
 }
 
-// Extra leak needles for a nulled original (v12), beside the
-// original itself: a binary column nulled from an unsigned
+// Binary columns keep their own byte rule (v20.1): a
+// binary type, or a text type under the binary
+// charset/collation, may hold non-UTF-8 bytes.
+fn is_binary_column(typ: str, coll: str) -> bool {
+    is_binary_type(typ) || coll == "binary"
+}
+
+fn invalid_utf8_msg(label: str) -> str {
+    let msg = "value is not valid UTF-8 in column "
+    msg.push(label)
+    msg.push(" (closed; the dump file is probably latin1-encoded -- dump again with --default-character-set=utf8mb4; binary columns are exempt)")
+    msg
+}
+
+
+// v20.2: single-byte encodings transcoded to UTF-8,
+// for decoded hex search: a hex literal in a text
+// column carrying latin1 (or cp1252 0x80-0x9F)
+// bytes of a name whose masked copy stands as
+// UTF-8 text. Binary types are exempt (README:
+// a name in a BLOB in another encoding is not
+// found, either direction -- mask/null it).
+fn latin1_to_utf8(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for k in 0..bytes.len() {
+        let b = bytes[k]
+        if b < 128 {
+            out.push(b)
+        } else {
+            out.push(192 + b / 64)
+            out.push(128 + b % 64)
+        }
+    }
+    out
+}
+
+fn cp1252_to_utf8(bytes: [u8]) -> Vec<u8> {
+    // 0x80-0x9F printable mappings; undefined slots
+    // (81 8D 8F 90 9D) keep the C1 code point
+    let hi: Vec<u64> = [
+        8364, 129, 8218, 402, 8222, 8230, 8224, 8225,
+        710, 8240, 352, 8249, 338, 141, 381, 143,
+        144, 8216, 8217, 8220, 8221, 8226, 8211, 8212,
+        732, 8482, 353, 8250, 339, 157, 382, 376]
+    let out: Vec<u8> = []
+    for k in 0..bytes.len() {
+        let b = bytes[k]
+        let cp: u64 = if b >= 128 && b < 160 {
+            hi[(b - 128).to_u64()]
+        } else { b.to_u64() }
+        if cp < 128 {
+            out.push(cp.to_u8())
+        } else if cp < 2048 {
+            out.push((192 + cp / 64).to_u8())
+            out.push((128 + cp % 64).to_u8())
+        } else {
+            out.push((224 + cp / 4096).to_u8())
+            out.push((128 + (cp / 64) % 64).to_u8())
+            out.push((128 + cp % 64).to_u8())
+        }
+    }
+    out
+}
+
+fn has_nonascii(bytes: [u8]) -> bool {
+    for k in 0..bytes.len() {
+        if bytes[k] >= 128 { return true }
+    }
+    false
+}
+
+// Is this INSERT value a hex/bit literal form
+// (0x../0b.. number, X'..'/B'..' prefixed)?
+fn is_hex_literal(vbytes: [u8], vkind: u64) -> bool {
+    if vkind == 0 {
+        let prefix = literal_prefix(vbytes, 0,
+                                    vbytes.len())
+        return prefix == "x" || prefix == "b"
+    }
+    if vkind == 1 {
+        let raw: Vec<u8> = []
+        for k in 0..vbytes.len() {
+            if !is_ws(vbytes[k]) { raw.push(vbytes[k]) }
+        }
+        return raw.len() > 2 && raw[0] == 48
+            && (raw[1] == 120 || raw[1] == 88
+                || raw[1] == 98 || raw[1] == 66)
+    }
+    false
+}
+
+// Extra leak needles for a nulled/fixed original, beside the
+// original itself: a column nulled/fixed from an unsigned
 // 0x../0b.. literal carries its value as decoded bytes, so a
 // kept copy of those bytes (not just the hex text) is a leak;
 // and a nulled value with trailing spaces is also searched
@@ -5534,20 +6090,30 @@ fn is_binary_type(typ: str) -> bool {
 fn null_extra_needles(typ: str, orig: [u8], is_number: bool)
         -> Vec<Vec<u8>> {
     let out: Vec<Vec<u8>> = []
-    if is_number && is_binary_type(typ) && orig.len() > 2
+    // v20.2: decoded hex bytes for every text type
+    // and CHARACTER SET binary text (typ is still a
+    // text type there), not binary types only: a
+    // null/fixed varchar given as 0x.. carries the
+    // name as decoded bytes, and its latin1/cp1252
+    // transcoding matches a kept UTF-8 copy.
+    if is_number
+        && (is_binary_type(typ) || is_text_type(typ))
+        && orig.len() > 2
         && orig[0] == 48
         && (orig[1] == 120 || orig[1] == 88
             || orig[1] == 98 || orig[1] == 66) {
         let dec = decode_hex_number(orig)
         out.push(dec.clone())
-        // v13: the decoded bytes trimmed too (X'..' already
-        // reached this via the string path below)
         let dlen = dec.len()
         while dlen > 0 && dec[dlen - 1] == 32 { dlen -= 1 }
         if dlen > 0 && dlen < dec.len() {
             let dtrim: Vec<u8> = []
             for k in 0..dlen { dtrim.push(dec[k]) }
             out.push(dtrim)
+        }
+        if has_nonascii(dec) && !valid_utf8(dec) {
+            out.push(latin1_to_utf8(dec))
+            out.push(cp1252_to_utf8(dec))
         }
     }
     let tlen = orig.len()
@@ -5575,8 +6141,7 @@ fn trimmed_needle(orig: [u8]) -> Vec<u8> {
     out
 }
 
-// Canonical escaped forms of a whole original (v9, reviewer seq
-// 830 point 1): the raw decoded bytes are NOT a substring of
+// Canonical escaped forms of a whole original (v9): the raw decoded bytes are NOT a substring of
 // the SQL-escaped copy a kept column/comment carries when the
 // value contains ' " \ newline NUL etc ('Bob O\'Example',
 // 'O''Example', 'DOMAIN\\alice', a two-line address, JSON
@@ -5838,7 +6403,7 @@ fn has_scoped_leak_ok(pols: Vec<Pol>) -> bool {
     false
 }
 
-// Collation normalisation of decoded value bytes (reviewer seq 721).
+// Collation normalisation of decoded value bytes.
 // Class 1: printable ASCII only, lower-case, strip trailing spaces.
 // Class 3: printable ASCII only, lower-case only (nopad).
 // Class 2: raw bytes. Returns (ok, error, norm_bytes); the error
@@ -5900,7 +6465,7 @@ fn norm_is_identity(norm_class: u64, bytes: [u8]) -> bool {
 }
 
 // HMAC message prefix: link domain + normalisation version.
-// The collation class is NOT in the message (reviewer seq 791):
+// The collation class is NOT in the message:
 // alice@example.test normalised under general_ci and under
 // 0900_ai_ci is the same bytes and must get one fake, or a
 // database moving collations silently breaks every join.
@@ -5924,7 +6489,7 @@ fn pseudo_domain(domain: str) -> str {
     d
 }
 
-// Fake encoding (reviewer seq 791 / reviewer seq 788): m- plus
+// Fake encoding: m- plus
 // (fake_len-2) lowercase base36 digits of the HMAC digest
 // modulo 36^(fake_len-2). len=15 -> 13 digits, 67 bits
 // (1e6 distinct: expected collision pairs ~3e-9, vs 32 bits
@@ -5964,7 +6529,7 @@ fn pseudo_bits(fake_len: u64) -> u64 {
 
 // "Safe up to about N distinct values" at 1% collision risk:
 // N ~ 0.1414 * 2^(bits/2). Printed per group in the receipt
-// (reviewer seq 791) so a short fake is a stated bound, not a
+// so a short fake is a stated bound, not a
 // surprise refusal after all the work.
 fn pseudo_safe_1pct(fake_len: u64) -> str {
     let table: Vec<str> = [
@@ -5977,8 +6542,7 @@ fn pseudo_safe_1pct(fake_len: u64) -> str {
 }
 
 // Key fingerprint for the receipt: first 32 hex (128 bits) of
-// HMAC(key, fixed text) (reviewer seq 804: 8 hex was a 32-bit id
-// two different keys could plausibly share). Two dumps sharing
+// HMAC(key, fixed text). Two dumps sharing
 // a key id share a key, so their rows can be matched by anyone
 // holding both; one key per recipient. Never the key itself.
 // The key must be at least 32 bytes long; that is a length
@@ -6583,7 +7147,7 @@ fn is_text_type(typ: str) -> bool {
 }
 
 // Date/time and numeric column families: the null/fixed
-// dispositions (reviewer seq 803). mask on these refuses by name
+// dispositions. mask on these refuses by name
 // suggesting null/fixed; fixed:VALUE is validated per type.
 fn is_date_type(typ: str) -> bool {
     typ == "date" || typ == "datetime" || typ == "timestamp"
@@ -6978,6 +7542,20 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     }
     ctx.pols[pi].count += 1
     if ctx.pols[pi].action == 0 {
+        // v20.1: a kept non-binary string that is not
+        // valid UTF-8 is a mixed-encoding copy leak
+        // search cannot see (latin1 byte vs UTF-8 needle)
+        if (kinds[vt] == T_STRING || kinds[vt] == T_PREFIXED)
+            && !is_binary_column(ctx.cols[cidx].typ.clone(),
+                                 ctx.cols[cidx].coll.clone()) {
+            let (okd2, dec2) = decode_string_token(
+                data, starts[vt], ends[vt])
+            if okd2 && !valid_utf8(dec2) {
+                return (false, starts[vt], invalid_utf8_msg(
+                    col_label(db.clone(), tname.clone(),
+                              cname.clone())))
+            }
+        }
         if !ctx.pols[pi].leak_ok {
             // v10/v15: a transformed kept literal (mixed
             // escapes, X'..', 0x..) is decoded with the
@@ -7059,6 +7637,25 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 // ASCII-only JSON needle (v15)
                 ctx.kept_decoded.push(kdec.clone())
                 ctx.kept_decoded_tags.push(scoped_tag * 2)
+                // v20.2: kept hex literal in a text
+                // column (CHARACTER SET binary text
+                // included) carrying latin1/cp1252
+                // bytes: search transcoded to UTF-8
+                // too. Binary types exempt.
+                if is_text_type(ctx.cols[cidx].typ)
+                    && is_hex_literal(
+                        data[starts[vt]..ends[vend - 1]], vk)
+                    && has_nonascii(kdec)
+                    && !valid_utf8(kdec) {
+                    ctx.kept_decoded.push(
+                        latin1_to_utf8(kdec))
+                    ctx.kept_decoded_tags.push(
+                        scoped_tag * 2)
+                    ctx.kept_decoded.push(
+                        cp1252_to_utf8(kdec))
+                    ctx.kept_decoded_tags.push(
+                        scoped_tag * 2)
+                }
                 if doc_status == 0 {
                     // v16: not decoded as a valid JSON
                     // document, so whole-text JSON-unescape
@@ -7131,6 +7728,14 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
             return (false, starts[vt],
                     "non-literal value in null/fixed column (closed)")
         }
+        if (kinds[vt] == T_STRING || kinds[vt] == T_PREFIXED)
+            && !is_binary_column(ctx.cols[cidx].typ.clone(),
+                                 ctx.cols[cidx].coll.clone())
+            && !valid_utf8(orig) {
+            return (false, starts[vt], invalid_utf8_msg(
+                col_label(db.clone(), tname.clone(),
+                          cname.clone())))
+        }
         let repl = "NULL"
         if ctx.pols[pi].action == 4 {
             let (okf, lit, _why) = fixed_literal(
@@ -7154,9 +7759,11 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         } else {
             ctx.pols[pi].too_short += 1
         }
-        if ctx.pols[pi].action == 3 {
-            // binary 0x decoded bytes + trailing-space
-            // trimmed variant (v12)
+        if ctx.pols[pi].action == 3
+            || ctx.pols[pi].action == 4 {
+            // decoded 0x bytes (every text type +
+            // binary-charset text, v20.2) +
+            // trailing-space trimmed variant (v12)
             let is_num = kinds[vt] == T_NUMBER
                 || sym_is(data, kinds, starts, vt, 43)
                 || sym_is(data, kinds, starts, vt, 45)
@@ -7174,7 +7781,7 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     let typ = ctx.cols[cidx].typ.clone()
     if ctx.pols[pi].action == 2 && is_numeric_type(typ.clone()) {
         // marker on a numeric column replaces with 0 (marker test
-        // must be able to cover every column, reviewer 708 check 2)
+        // must be able to cover every column,)
         if kinds[vt] != T_NUMBER
             && !sym_is(data, kinds, starts, vt, 43)
             && !sym_is(data, kinds, starts, vt, 45)
@@ -7228,6 +7835,13 @@ fn handle_value(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
         // above, JSON null / 'NULL' / empty are distinct values
         return (false, starts[vt],
                 "invalid JSON in masked JSON column (closed)")
+    }
+    if !is_binary_column(typ.clone(),
+                         ctx.cols[cidx].coll.clone())
+        && !valid_utf8(bytes) {
+        return (false, starts[vt], invalid_utf8_msg(
+            col_label(db.clone(), tname.clone(),
+                      cname.clone())))
     }
     let pseudo = ""
     let needle_bytes = bytes.clone()
@@ -7534,7 +8148,46 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                  ends[first]) {
         first = next_m(kinds, first + 1, b)
     }
+    // v20.2: everything outside INSERT values must
+    // be valid UTF-8 (raw latin1 DDL/comment/ENUM/
+    // DEFAULT/table comment/SQL comment refuses).
+    // v20.3: sole exemption is a snapshot CREATE
+    // TRIGGER/VIEW definition body while
+    // character_set_client is latin1 (above).
+    let is_insert_stmt = first < b
+        && (word_is(data, kinds, starts, ends, first,
+                    "INSERT")
+            || word_is(data, kinds, starts, ends, first,
+                       "REPLACE"))
+    let bad_tok = b
+    for t in a..b {
+        if is_insert_stmt
+            && (kinds[t] == T_STRING
+                || kinds[t] == T_PREFIXED) {
+            continue
+        }
+        if valid_utf8(data[starts[t]..ends[t]]) {
+            continue
+        }
+        if snap_latin1_body_exempt(data, kinds, starts,
+                                  ends, b, first, t,
+                                  ctx) {
+            continue
+        }
+        bad_tok = t
+        break
+    }
+    if bad_tok < b {
+        return (false, starts[bad_tok],
+                outside_utf8_msg())
+    }
     if first >= b { return (true, 0, "") }
+    if ctx.snapshot && is_insert_stmt
+        && (ctx.snap_cs_client_latin1
+            || ctx.snap_cs_results_latin1) {
+        return (false, starts[first],
+                snap_latin1_insert_msg())
+    }
     if kinds[first] == T_COND {
         // Conditional-fragment-only statement. Values/mask
         // accept only the allowlisted SET / ALTER KEYS forms.
@@ -7558,6 +8211,12 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 return (false, starts[pos],
                         "tokens after /*! */ fragment (closed)")
             }
+            if ctx.snapshot {
+                snapshot_latin1_state(
+                    cond_inner_norm(data, starts[pos],
+                                    ends[pos]),
+                    mut ctx)
+            }
             if cond_allowed(data, starts[pos], ends[pos]) {
                 if pending > 0 || obj_kind > 0 || sole {
                     return (false, starts[pos],
@@ -7567,6 +8226,11 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                 continue
             }
             if !ctx.snapshot {
+                if latin1_client_set(cond_inner_norm(
+                        data, starts[pos], ends[pos])) {
+                    return (false, starts[pos],
+                            latin1_client_msg())
+                }
                 return (false, starts[pos],
                         "conditional view/routine/SET fragment (closed)")
             }
@@ -7680,13 +8344,13 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                                       norm_all.len(), "ASCII")
                     || contains_upper(std.bytes.of_str(norm_all), 0,
                                       norm_all.len(), "BINARY")
+                    || contains_upper(
+                            std.bytes.of_str(norm_all), 0,
+                            norm_all.len(), "LATIN1")
                     || (ctx.snapshot
-                        && (contains_upper(
+                        && contains_upper(
                                 std.bytes.of_str(norm_all), 0,
-                                norm_all.len(), "LATIN1")
-                            || contains_upper(
-                                std.bytes.of_str(norm_all), 0,
-                                norm_all.len(), "UTF8MB3")))) {
+                                norm_all.len(), "UTF8MB3"))) {
                     return (false, starts[first],
                             "unsupported database character set (closed)")
                 }
@@ -7753,10 +8417,34 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
                     norm_all.len(), "UTF8MB3") {
                 dcs = "utf8mb3"
             }
-            if dcs == "" && ctx.snapshot && contains_upper(
-                    std.bytes.of_str(norm_all.clone()), 0,
-                    norm_all.len(), "LATIN1") {
+            if dcs == "" && (contains_upper(
+                        std.bytes.of_str(norm_all.clone()), 0,
+                        norm_all.len(), "CHARACTERSETLATIN1")
+                    || contains_upper(
+                        std.bytes.of_str(norm_all.clone()), 0,
+                        norm_all.len(), "CHARSETLATIN1")
+                    || contains_upper(
+                        std.bytes.of_str(norm_all.clone()), 0,
+                        norm_all.len(), "CHARACTERSET=LATIN1")
+                    || contains_upper(
+                        std.bytes.of_str(norm_all.clone()), 0,
+                        norm_all.len(), "CHARSET=LATIN1")) {
                 dcs = "latin1"
+            }
+            // v20: database latin1 with no collation is
+            // implicit latin1_swedish_ci; any other latin1
+            // collation (plain or inside the conditional
+            // fragment) refuses outside snapshot mode
+            if dcs == "latin1" && dcoll == "" {
+                dcoll = "latin1_swedish_ci"
+            }
+            if dcoll == "latin1_swedish_ci" && dcs == "" {
+                dcs = "latin1"
+            }
+            if !ctx.snapshot
+                && !latin1_pair_ok(dcs.clone(), dcoll.clone()) {
+                return (false, starts[first],
+                        "unsupported latin1 collation (closed; only latin1_swedish_ci is modelled)")
             }
             if dbname != "" && (dcs != "" || dcoll != "") {
                 let replaced = false
@@ -7819,7 +8507,7 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     if has_cond {
         // GTID_PURGED set carries a /*!80000 '+'*/ fragment;
         // name the way out instead of the generic refusal
-        // (reviewer seq 791). Values mode may pass it.
+        //. Values mode may pass it.
         let norm = normalised(data, starts[first], ends[b - 1])
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
                           "GTID_PURGED") {
@@ -7924,14 +8612,22 @@ fn analyze_statement(data: [u8], kinds: Vec<u64>, starts: Vec<u64>,
     }
     if word_is(data, kinds, starts, ends, first, "SET") {
         let norm = normalised(data, starts[first], ends[b - 1])
-        if set_allowed(norm.clone()) { return (true, 0, "") }
-        if ctx.snapshot && snapshot_set_allowed(norm.clone()) {
+        if set_allowed(norm.clone()) {
+            if ctx.snapshot {
+                snapshot_latin1_state(norm.clone(),
+                                      mut ctx)
+            }
             return (true, 0, "")
         }
+        if ctx.snapshot && snapshot_set_allowed(norm.clone()) {
+            snapshot_latin1_state(norm.clone(), mut ctx)
+            return (true, 0, "")
+        }
+        if latin1_client_set(norm.clone()) {
+            return (false, starts[first], latin1_client_msg())
+        }
         // GTID_PURGED is diagnostic-only: values may pass it, mask
-        // refuses (reviewer seq 791: mysqldump writes SQL_LOG_BIN
-        // only together with GTID_PURGED, and an ordinary user
-        // cannot load it, error 1227; name the way out)
+        // refuses
         if contains_upper(std.bytes.of_str(norm), 0, norm.len(),
                           "GTID_PURGED") {
             if ctx.mode == 2 { return (true, 0, "") }
@@ -8524,11 +9220,11 @@ fn leak_check_memory(out: Vec<u8>, needles0: Vec<Vec<u8>>,
     (true, "")
 }
 
-// Policy summary: counts only, never original values (reviewer 709).
+// Policy summary: counts only, never original values.
 fn policy_summary(ctx: Ctx) -> str {
-    // summary: counts only, never original values (reviewer 709);
+    // summary: counts only, never original values;
     // key id + group config so cross-dump mismatches are
-    // visible, never the key (reviewer seq 791 / reviewer seq 788)
+    // visible, never the key
     let summary = ""
     if ctx.key != "" {
         summary.push("key_id=")
@@ -8585,7 +9281,7 @@ fn policy_summary(ctx: Ctx) -> str {
         }
         if ctx.pols[pi].action == 3 {
             // FK child null removes the relationship, it does
-            // not preserve it (reviewer seq 813): say so per column
+            // not preserve it: say so per column
             for fi in 0..ctx.fk_child_db.len() {
                 if ctx.fk_child_db[fi] == ctx.pols[pi].db
                     && ctx.fk_child_tbl[fi] == ctx.pols[pi].table
@@ -8752,6 +9448,8 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
         kept_decoded_tags: [], json_depth_over: 0,
         key: key.clone(),
         snapshot: false, snap_lines: [], fk_grp: [], skip_keys: [],
+        snap_cs_client_latin1: false,
+        snap_cs_results_latin1: false,
         db_map_old: db_map_old, db_map_new: db_map_new
     }
     let (oka, posa, erra) = analyze(data, kinds, starts, ends, mut ctx)
@@ -8830,8 +9528,7 @@ fn process(data: [u8], lex_mode: u64, lex_n: u64, mode: u64,
             return (false, 0, leak_msg2, stats, [], "")
         }
     }
-    // final whole-file leak search, case-insensitive (reviewer 708;
-    // v7 span/boundary/attribution rules in leak_check_memory):
+    // final whole-file leak search, case-insensitive:
     // a masked original surviving in a comment, a kept column or
     // anywhere else refuses the whole run (hit=value: only a
     // decoded member-name entry reports hit=member_name)
@@ -8964,7 +9661,7 @@ fn lex_one(d: [u8], i: u64, eof: bool) -> (u64, u64, u64, str) {
         }
         if j == n && !eof { return (1, 0, 0, "") }
         // charset introducer may have whitespace before the quote
-        // (_binary 'x', reviewer seq 721 oracle)
+        // (_binary 'x', review oracle)
         let qi = j
         if d[i] == 95 {
             while qi < n && is_ws(d[qi]) { qi += 1 }
@@ -9575,7 +10272,7 @@ fn span_suppresses(pipe: Pipe, pos: u64, len: u64, pi: u64,
 // verified by stat; false (and the file removed) if it exists,
 // cannot be created, or the mode cannot be set/verified. Spill
 // records hold masked originals, as sensitive as the dump
-// (reviewer 756), so a platform that cannot honour 0600 refuses.
+//, so a platform that cannot honour 0600 refuses.
 fn create_exclusive(path: str) -> bool needs { std.sys.Fs } {
     let fd = try { std.sys.Fs.open(path.clone(),
                                    std.sys.OpenHow.CreateNew)? }
@@ -9848,8 +10545,7 @@ fn leak_fail(mut pipe: Pipe, pi: u64, count: u64,
     pipe_fail(mut pipe, 0, msg)
 }
 
-// Phase high-water RSS for the memory breakdown (reviewer seq
-// 804): BLOOD_MASK_DEBUG_RSS=1 prints VmHWM at each stage
+// Phase high-water RSS for the memory breakdown : BLOOD_MASK_DEBUG_RSS=1 prints VmHWM at each stage
 // boundary to stderr. Linux /proc; silently absent elsewhere.
 fn debug_rss(pipe: Pipe, phase: str) needs { std.sys.Fs, std.sys.Stdio } {
     if !pipe.debug_rss { return }
@@ -9913,7 +10609,7 @@ fn disk_observe(mut pipe: Pipe, live: u64) -> bool {
     true
 }
 
-// Reserve-before-write (reviewer seq 776): a single large literal /
+// Reserve-before-write: a single large literal /
 // spill append must not jump past the budget between checkpoints.
 // live is the caller's current temp+spill estimate, extra the
 // worst-case bytes about to be appended (record + output + span);
@@ -9990,7 +10686,7 @@ fn disk_observe_files(mut pipe: Pipe, temp_path: str) -> bool
 // old name appended the seed to the parent path at every
 // recursive split, so depth ~6 passed 255 bytes and normal
 // data failed ENAMETOOLONG depending on pid/nonce length
-// (reviewer seq 830 point 4). The base argument is ignored now;
+//. The base argument is ignored now;
 // every spill file lives in the work dir by construction.
 fn pipe_unique_path(mut pipe: Pipe, _base: str) -> str {
     pipe.counter += 1
@@ -10223,7 +10919,7 @@ fn stage_needle(mut pipe: Pipe, orig: [u8], pi: u64) -> bool
     true
 }
 
-// Adaptive Bloom size (reviewer seq 804): ~10 bits per needle at
+// Adaptive Bloom size: ~10 bits per needle at
 // the worst-case count the spill file could hold (min record
 // 22 bytes), floored at 64 KiB, capped at 16 MiB per filter
 // (v14; v13 grew uncapped with the needle file, ~1/17 of the
@@ -11961,7 +12657,7 @@ struct ColPlan {
     norm_class: u64, domain: str, col_len: u64, has_policy: bool,
     values_prefix: str, fake_len: u64, fixed_val: str,
     leak_ok: bool, leak_scoped: bool, scale: u64,
-    unsigned: bool
+    unsigned: bool, binary_col: bool
 }
 
 fn plan_dummy() -> ColPlan {
@@ -11970,7 +12666,7 @@ fn plan_dummy() -> ColPlan {
               has_policy: false, values_prefix: "", fake_len: 31,
               fixed_val: "", leak_ok: false,
               leak_scoped: false, scale: 0,
-              unsigned: false }
+              unsigned: false, binary_col: false }
 }
 
 fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
@@ -11998,7 +12694,10 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
             values_prefix: values_prefix, fake_len: 31,
             fixed_val: "", leak_ok: false, leak_scoped: false,
             scale: ctx.cols[cidx].scale,
-            unsigned: ctx.cols[cidx].unsigned
+            unsigned: ctx.cols[cidx].unsigned,
+            binary_col: is_binary_column(
+                ctx.cols[cidx].typ.clone(),
+                ctx.cols[cidx].coll.clone())
         })
     }
     let norm_class = if ctx.pols[pi].exact { 6 }
@@ -12047,7 +12746,10 @@ fn build_plan(mut pipe: Pipe, mut ctx: Ctx, tidx: u64, cidx: u64,
         leak_ok: ctx.pols[pi].leak_ok,
         leak_scoped: ctx.pols[pi].leak_ok_srcs.len() > 0,
         scale: ctx.cols[cidx].scale,
-        unsigned: ctx.cols[cidx].unsigned
+        unsigned: ctx.cols[cidx].unsigned,
+        binary_col: is_binary_column(
+            ctx.cols[cidx].typ.clone(),
+            ctx.cols[cidx].coll.clone())
     })
 }
 
@@ -12196,6 +12898,14 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     let pi = plan.pi
     ctx.pols[pi].count += 1
     if plan.action == 0 || vkind == 2 {
+        if plan.action == 0 && vkind == 0 && !plan.binary_col {
+            let (okd2, dec2) = decode_string_token(
+                vbytes, 0, vbytes.len())
+            if okd2 && !valid_utf8(dec2) {
+                return pipe_fail(mut pipe, vpos,
+                    invalid_utf8_msg(plan.label.clone()))
+            }
+        }
         // keep, or NULL stays NULL (join semantics kept, also
         // under fixed:); SQL NULL is distinct from the string
         // 'NULL' and from JSON null, masked below. A leak-ok
@@ -12278,6 +12988,26 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
                         scoped_tag * 2, vpos) {
                     return false
                 }
+                // v20.2: kept hex literal in a text
+                // column (CHARACTER SET binary text
+                // included) carrying latin1/cp1252
+                // bytes: search transcoded to UTF-8
+                // too. Binary types exempt.
+                if is_text_type(plan.typ)
+                    && is_hex_literal(vbytes, vkind)
+                    && has_nonascii(kdec)
+                    && !valid_utf8(kdec) {
+                    if !spill_kept_entry(mut pipe,
+                            latin1_to_utf8(kdec),
+                            scoped_tag * 2, vpos) {
+                        return false
+                    }
+                    if !spill_kept_entry(mut pipe,
+                            cp1252_to_utf8(kdec),
+                            scoped_tag * 2, vpos) {
+                        return false
+                    }
+                }
                 if doc_status == 0 {
                     // v16: not decoded as a valid JSON
                     // document, so whole-text JSON-unescape
@@ -12329,7 +13059,7 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     }
     let typ = plan.typ.clone()
     if plan.action == 3 || plan.action == 4 {
-        // null / fixed:VALUE (reviewer seq 803)
+        // null / fixed:VALUE
         if vkind == 5 {
             return pipe_fail(mut pipe, vpos,
                 "DEFAULT value in null/fixed column (closed)")
@@ -12355,6 +13085,11 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
             return pipe_fail(mut pipe, vpos,
                 "non-literal value in null/fixed column (closed)")
         }
+        if vkind == 0 && !plan.binary_col
+            && !valid_utf8(orig) {
+            return pipe_fail(mut pipe, vpos,
+                invalid_utf8_msg(plan.label.clone()))
+        }
         let repl = "NULL"
         if plan.action == 4 {
             let (okf, lit, _why) = fixed_literal(
@@ -12378,9 +13113,11 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
         } else {
             ctx.pols[pi].too_short += 1
         }
-        if plan.action == 3 {
-            // binary 0x decoded bytes + trailing-space
-            // trimmed variant (v12), same source column
+        if plan.action == 3 || plan.action == 4 {
+            // decoded 0x bytes (every text type +
+            // binary-charset text, v20.2) +
+            // trailing-space trimmed variant (v12),
+            // same source column
             let extras = null_extra_needles(
                 typ.clone(), orig, vkind == 1)
             for ei in 0..extras.len() {
@@ -12507,6 +13244,10 @@ fn handle_value_s(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
     if typ == "json" && !json_valid(bytes) {
         return pipe_fail(mut pipe, vpos,
                          "invalid JSON in masked JSON column (closed)")
+    }
+    if !plan.binary_col && !valid_utf8(bytes) {
+        return pipe_fail(mut pipe, vpos,
+            invalid_utf8_msg(plan.label.clone()))
     }
     let pseudo = ""
     if plan.action == 2 {
@@ -12891,6 +13632,12 @@ fn peek_meaningful(mut pipe: Pipe, mut r: Reader, fd_in: std.os.Fd,
     while true {
         if !reader_peek(mut r, fd_in, 0) { return false }
         if is_trivia(reader_kind(r, 0)) {
+            if (pipe.mode == 2 || pipe.mode == 3)
+                && !valid_utf8(reader_token_bytes(r, 0)) {
+                pipe_fail(mut pipe, reader_abs_start(r, 0),
+                          outside_utf8_msg())
+                return false
+            }
             if pipe.mode == 0 || pipe.mode == 3 {
                 let s0 = r.starts[r.qhead]
                 let e0 = r.ends[r.qhead]
@@ -12944,6 +13691,20 @@ fn process_set_insert(mut pipe: Pipe, mut ctx: Ctx, fd_out: std.os.Fd,
             return false
         }
         return copy_bytes_out(mut pipe, fd_out, mut out, term)
+    }
+    if pipe.snapshot
+        && (ctx.snap_cs_client_latin1
+            || ctx.snap_cs_results_latin1) {
+        return pipe_fail(mut pipe, stmt.base,
+                         snap_latin1_insert_msg())
+    }
+    let bad_set_tok = outside_utf8_bad(
+        data, stmt.kinds, stmt.starts, stmt.ends, 0,
+        stmt.kinds.len(), true)
+    if bad_set_tok < stmt.kinds.len() {
+        return pipe_fail(mut pipe,
+            stmt.base + stmt.starts[bad_set_tok],
+            outside_utf8_msg())
     }
     let (status, _ep, _em, qdb, tname, col_names, kw_pos) =
         parse_insert_header(data, stmt.kinds, stmt.starts, stmt.ends)
@@ -13104,6 +13865,23 @@ fn stream_insert(mut pipe: Pipe, mut ctx: Ctx, fd_in: std.os.Fd,
                 col_names = cols
                 break
             }
+        }
+    }
+    if (pipe.mode == 2 || pipe.mode == 3)
+        && pipe.snapshot
+        && (ctx.snap_cs_client_latin1
+            || ctx.snap_cs_results_latin1) {
+        return pipe_fail(mut pipe, stmt.base,
+                         snap_latin1_insert_msg())
+    }
+    if pipe.mode == 2 || pipe.mode == 3 {
+        let bad_hdr = outside_utf8_bad(
+            stmt.data.view_of(), stmt.kinds, stmt.starts,
+            stmt.ends, 0, stmt.kinds.len(), false)
+        if bad_hdr < stmt.kinds.len() {
+            return pipe_fail(mut pipe,
+                stmt.base + stmt.starts[bad_hdr],
+                outside_utf8_msg())
         }
     }
     if status == 2 {
@@ -13402,6 +14180,12 @@ fn stream_statements(mut pipe: Pipe, mut ctx: Ctx, fd_in: std.os.Fd,
             break
         }
         if is_trivia(reader_kind(r, 0)) {
+            if (pipe.mode == 2 || pipe.mode == 3)
+                && !valid_utf8(reader_token_bytes(r, 0)) {
+                return pipe_fail(mut pipe,
+                    reader_abs_start(r, 0),
+                    outside_utf8_msg())
+            }
             if !copy_current_token(mut pipe, mut r, fd_out, mut out) {
                 return false
             }
@@ -13916,6 +14700,8 @@ fn run_stream(mode: u64, in_path: str, out_path: str,
         kept_decoded_tags: [], json_depth_over: 0,
         key: key.clone(),
         snapshot: snapshot, snap_lines: [], fk_grp: [],
+        snap_cs_client_latin1: false,
+        snap_cs_results_latin1: false,
         skip_keys: [],
         db_map_old: db_map_old, db_map_new: db_map_new
     }
@@ -14233,6 +15019,8 @@ fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("leak-ok names one kept column whose values may contain a masked original; scoped leak-ok= allows only that source column's originals there, other sources still refuse; keep-meta lets COMMENT/enum metadata on a masked column pass")
     std.sys.Stdio.eprintln("plain IN.sql OUT.sql refuses: use --copy for an identical unmasked copy or --mask POLICY to mask; the receipt lists every kept text column (whole-value leak search only, parts of masked values are not caught)")
     std.sys.Stdio.eprintln("collation migration: compare receipt norm classes; migrating collation can merge/split groups, joins not guaranteed preserved")
+    std.sys.Stdio.eprintln("latin1: only latin1_swedish_ci is modelled (class1 pad-space _ci, printable ASCII; non-ASCII refuses unless policy exact); other latin1 collations refuse; a latin1-encoded dump file (SET NAMES latin1) refuses -- dump again with --default-character-set=utf8mb4; non-binary values and everything outside INSERT values must be valid UTF-8; snapshot trigger/view SET character_set_client/results=latin1 passes, INSERT before restore refuses")
+    std.sys.Stdio.eprintln("DEFAULT on a mask/marker/null/fixed column: only DEFAULT NULL and DEFAULT '' pass; any other DEFAULT refuses naming the column (keep columns unaffected, keep-meta does not exempt a DEFAULT)")
     std.sys.Stdio.eprintln("limits: token 17MiB, statement 8MiB/200k tokens, spill leaf 1MiB, AC needles 256KiB, Bloom adaptive capped at 16MiB per filter (two filters on the long-needle join, so Bloom memory <=32MiB; past the cap false positives cost candidate spill/time, never correctness); beyond a cap the run refuses")
     std.sys.Stdio.eprintln("BLOOD_MASK_DEBUG_RSS=1 prints phase VmHWM to stderr (memory breakdown)")
 }
@@ -14494,7 +15282,7 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         "error: both --key-file and BLOOD_MASK_KEY set (closed)")
                     return 2
                 }
-                // private key file (reviewer seq 776): regular file,
+                // private key file: regular file,
                 // owner-only permissions, contents never logged
                 let st = try { std.sys.Fs.stat(key_file.clone())? }
                          catch { std.sys.IoError { .. } => {
@@ -14547,8 +15335,8 @@ fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if key.len() < 32 {
                 // weak key: one known value lets an attacker
                 // guess it, then try every phone number
-                // (reviewer seq 791). 32 bytes is a length floor,
-                // not entropy (reviewer seq 804).
+                //. 32 bytes is a length floor,
+                // not entropy.
                 std.sys.Stdio.eprintln(
                     "error: mask key under 32 bytes (closed; use 32+ random bytes, e.g. openssl rand -hex 32 -- length is not entropy, one key per recipient)")
                 return 2

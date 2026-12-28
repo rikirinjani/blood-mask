@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v5 gate (reviewer seq 776 / reviewer seq 778).
+"""blood-mask v5 gate.
 
 Synthetic data only. Real-mysqldump-shaped MariaDB 10.11 and
 MySQL 8.0 fixtures (hand-written to reviewer's measured forms; no
@@ -299,7 +299,7 @@ def main():
           r.returncode == 0 and len(fs) == 4 and fs[0] == fs[2]
           and fs[1] == fs[3], r.stderr.decode().strip())
 
-    # --- link domains (reviewer 776) ---
+    # --- link domains ---
     one_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `t` (`email` varchar(255) COLLATE utf8mb4_general_ci, `backup` varchar(255) COLLATE utf8mb4_general_ci) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;\n"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blood-mask v10 gate (reviewer seq 849).
+"""blood-mask v10 gate.
 
 Synthetic only. Decoded kept-value leak search: transformed
 kept INSERT literals (mixed SQL escaping, X'..'/B'..',

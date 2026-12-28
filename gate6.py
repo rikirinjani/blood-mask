@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""blood-mask v6 gate (reviewer seq 788 / reviewer seq 791).
+"""blood-mask v6 gate.
 
-Synthetic only. Real server-written dumps from reviewer (seq
-789/790, fixtures6/server-*.sql) masked and checked by exact
+Synthetic only. Real server-written dumps
+(fixtures6/server-*.sql) masked and checked by exact
 pair identity; m-base36 fake (len=15 = 67 bits); collation
 class out of the HMAC; --namespace; key >= 32 bytes + key_id
 receipt; kept enum/default/comment; GTID refusal naming
 --set-gtid-purged=OFF; composite FK tuple + NULL; crafted
 disk-budget exceed end to end; 1M distinct phones in
-varchar(15) must finish (reviewer check).
+varchar(15) must finish.
 """
 import os
 import pathlib
@@ -80,7 +80,7 @@ def main():
         print("error: ./mask not built", file=sys.stderr)
         return 1
 
-    # --- real server dumps (reviewer seq 789/790) ---
+    # --- real server dumps ---
     masked = {}
     for name in ("server-maria", "server-mysql"):
         r, dst = mask(name + ".sql", None, SERVER_POL,
@@ -104,7 +104,7 @@ def main():
               in r.stderr
               and b"distinct domain=ns:12:shop-made-up:doc values=2"
               in r.stderr, r.stderr.decode().strip()[-300:])
-        # exact pair identity (reviewer 788): order10->account1,
+        # exact pair identity: order10->account1,
         # 11->2, 12->1, 13 NULL; orphans 0 by construction
         check(f"{name}: pairs 10->1 11->2 12->1, 13 NULL",
               len(fs) == 16 and fs[13] == fs[0] and fs[14] == fs[4]
@@ -123,7 +123,7 @@ def main():
               b"key_id=" in r.stderr
               and KEY["BLOOD_MASK_KEY"].encode() not in r.stderr
               and KEY["BLOOD_MASK_KEY"].encode() not in out)
-    # class out of HMAC (reviewer 791 point 2): Alice fake identical
+    # class out of HMAC: Alice fake identical
     # in general_ci (Maria) and 0900_ai_ci (MySQL) files
     fa = fakes(masked["server-maria"])
     fb = fakes(masked["server-mysql"])
@@ -131,7 +131,7 @@ def main():
           "== 0900_ai_ci)", fa and fb and fa[0] == fb[0]
           and fa[4] == fb[4])
 
-    # --- kept enum/default/comment (reviewer 791 point 6) ---
+    # --- kept enum/default/comment ---
     settings = (
         "USE `synthetic`;\n"
         "CREATE TABLE `settings` (`id` int NOT NULL, "
@@ -192,7 +192,7 @@ def main():
     check("kept: COMMENT containing masked original refuses "
           "(leak search)", r.returncode != 0 and not dst.exists())
 
-    # --- key length + key_id + namespace (791.4 / 788) ---
+    # --- key length + key_id + namespace ---
     one_sql = (
         "USE `synthetic`;\nCREATE TABLE `t` (`email` varchar(255) "
         "COLLATE utf8mb4_general_ci) ENGINE=InnoDB "
@@ -243,7 +243,7 @@ def main():
           len(fakes_by_coll) == 2 and fakes_by_coll[0]
           and fakes_by_coll[0][0] == fakes_by_coll[1][0])
 
-    # --- composite FK tuple + NULL component (reviewer 788) ---
+    # --- composite FK tuple + NULL component ---
     comp_sql = (
         "USE `synthetic`;\n"
         "CREATE TABLE `p` (`a` varchar(50) COLLATE utf8mb4_general_ci, "
@@ -276,7 +276,7 @@ def main():
           and b",NULL)" in out and b"(3,NULL," in out,
           r.stderr.decode().strip())
 
-    # --- GTID refusal names the way out (791.7) ---
+    # --- GTID refusal names the way out ---
     gtid_sql = (
         "SET @@GLOBAL.GTID_PURGED=/*!80000 '+'*/ "
         "'11111111-2222-3333-4444-555555555555:1-5';\n"
@@ -287,7 +287,7 @@ def main():
           r.returncode != 0 and not dst.exists()
           and b"--set-gtid-purged=OFF" in r.stderr)
 
-    # --- crafted disk-budget exceed, end to end (reviewer 788) ---
+    # --- crafted disk-budget exceed, end to end ---
     # 2M single-column 5-char distinct codes: spill per row is
     # fixed-cost, input per row is 9 bytes, live temp+spill
     # passes the preflight estimate mid-run.
@@ -314,7 +314,7 @@ def main():
           and not leftovers, r.stderr.decode().strip()[-200:])
     src.unlink()
 
-    # --- 1M distinct phones varchar(15) must finish (791.3) ---
+    # --- 1M distinct phones varchar(15) must finish ---
     n = 1000000
     parts = []
     for start in range(0, n, 10000):

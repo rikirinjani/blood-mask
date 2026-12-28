@@ -1,7 +1,6 @@
 # blood-mask
 
-> **WARNING -- NOT PRODUCTION-SAFE.** Experimental, local-only
-> tool. Blood `std.crypto` is unaudited upstream, pseudonyms
+> **WARNING -- NOT PRODUCTION-SAFE.** Experimental tool. Blood `std.crypto` is unaudited upstream, pseudonyms
 > are deterministic under the key (not anonymity), and the
 > leak search is bounded (whole values only, see Can't).
 > Develop and test only on synthetic dumps, never a real one,
@@ -17,8 +16,22 @@ pseudonyms that keep joins, `null`/`fixed:` for dates and
 numbers, explicit `keep` for the rest), or refuses and writes
 nothing. It also emits a parsed-value oracle (`--values`) and
 a Delta v4 snapshot stream (`--snapshot`) for blood-delta.
-Local only, synthetic dumps only in development; experimental,
+Synthetic dumps only in development; experimental,
 not production-safe (unaudited Blood std.crypto).
+
+Status: v20.3 (package 0.20.3) built and gated locally on
+wholly synthetic data. v20 adds
+latin1_swedish_ci (class 1, below) and the DEFAULT rule
+for non-keep columns (below); v20.1 refuses a
+latin1-encoded dump file (below); v20.2 restores the
+snapshot trigger/view latin1 surrounding SET, widens
+decoded hex search to text types, and requires valid
+UTF-8 outside INSERT values (below); v20.3 exempts
+only a snapshot CREATE TRIGGER/VIEW definition body
+from that UTF-8 rule while `character_set_client` is
+latin1 (below). No compatibility with any real schema is
+claimed: structure-only trials with synthetic rows
+are not a server load.
 
 ## How
 
@@ -120,6 +133,7 @@ python3 gate16.py                     # whole-text JSON unescape (log/JSON-lines
 python3 gate17.py                     # disk estimate 18x masked+kept term, 1M short-row + 1M accented/kept-JSON default budget, explicit-budget live cap, escaped-copy shapes
 python3 gate18.py                     # explicit --disk-budget = hard live cap below estimate, --disk-budget-below-estimate compat no-op, receipt notes, copy/values/snapshot/chunk, usage errors
 python3 gate19.py                     # quoted text in valid JSON leak, explicit-budget live cap at 1M rows (900 MB passes / 500 MB stops), 18x estimate
+python3 gate20.py                     # latin1_swedish_ci class1 (other latin1 collations refuse, non-ASCII refuse/exact), DEFAULT NULL/'' only on non-keep columns, latin1 dump file / invalid UTF-8 refuse (v20.1), snapshot trigger/view latin1 SET + decoded hex text + UTF-8 outside values (v20.2), latin1 trigger/view body 0xE9 snapshot-only (v20.3)
 python3 stress7.py phones 1 2 4 8     # distinct-phone RSS scaling, isolated child
 python3 stress7.py mixed 4            # 4 GiB mixed dump RSS (slow)
 python3 stress15.py 8                 # 8M rows x 4 masked distinct columns + kept note, default disk budget (slow)
@@ -259,16 +273,20 @@ does any other conditional fragment, a lone
 `CREATE`/`DEFINER` fragment with no view/trigger after it,
 and any other SET assignment. Delta counts the good
 tables and reports the item with `complete=false`. A table whose table/column charset or
-collation is utf8mb3 or latin1 (including inherited database
-defaults) is emitted normally plus the `unsupported_charset`
+collation is utf8mb3, or latin1 under a collation other
+than latin1_swedish_ci (including inherited database
+defaults), is emitted normally plus the `unsupported_charset`
 extras token, and Delta skips that table by name; its rows
-are still receipt-counted. Plain partitioning and the MySQL
+are still receipt-counted. A latin1_swedish_ci table
+(explicit, or `CHARSET=latin1` with no collation, which
+reads as the latin1 default collation) is modelled in
+every mode since v20 and is not skipped. Plain partitioning and the MySQL
 `/*!50100 PARTITION BY ... */` conditional fragment both set
 the `partitioning` presence token. This is snapshot-only:
 mask/values modes still refuse views, triggers, DELIMITER,
-and utf8mb3/latin1, and snapshot mode still refuses other
-charsets, routines/events, and other unmodelled CREATE
-objects.
+utf8mb3 and non-swedish latin1 collations, and snapshot
+mode still refuses other charsets, routines/events, and
+other unmodelled CREATE objects.
 
 An empty created table is present in the schema and in the
 receipt row counts with 0 rows, so empty is distinguishable
@@ -420,16 +438,75 @@ escaped backtick):
   can carry a 1-3 byte original the leak search cannot
   search; keep-meta is still leak-searched, so a comment
   containing a searchable original refuses). Enum/set
-  members on a non-keep column likewise need keep-meta;
-  a DEFAULT on a non-keep column always refuses, and
-  masking an enum column refuses.
+  members on a non-keep column likewise need keep-meta.
+  A DEFAULT on a non-keep (mask/marker/null/fixed) column
+  is a value, not metadata: only DEFAULT NULL and DEFAULT ''
+  (plain empty string) pass, and every other DEFAULT value
+  refuses naming the column with the way out -- unquoted,
+  negative or decimal numbers, `0x..`, `b''`/`x''`,
+  TRUE/FALSE, CURRENT_TIMESTAMP, expressions such as
+  `(5551234)`/`(uuid())`, non-empty strings, and the
+  `_latin1''`/`N''`/`('')`/`""` spellings (deliberately
+  refused: one canonical empty form, no introducer or
+  collation semantics to model). Keep columns are
+  unaffected by any DEFAULT, keep-meta never exempts a
+  DEFAULT, and a `DEFAULT CHARSET=...` table option, a
+  column named `default`, a COMMENT string mentioning
+  DEFAULT, and `ON DELETE/UPDATE SET DEFAULT` do not
+  trigger the rule. Masking an enum column refuses.
 - Collation drives normalisation before the HMAC, per rules
   measured on MariaDB 10.11 and MySQL 8.0.46:
   tested PAD SPACE `_ci` collations
   (general/unicode/unicode_520/uca1400_ai) fold printable-ASCII
   case and trailing spaces; `general_nopad_ci` and MySQL 8's
   default `utf8mb4_0900_ai_ci` (NO PAD) fold case only and keep
-  trailing spaces; `_bin` keeps raw bytes. Table and database
+  trailing spaces; `_bin` keeps raw bytes. Since v20,
+  `latin1_swedish_ci` (explicit, or implicit from
+  `CHARSET=latin1` with no collation -- the latin1 default
+  collation on both servers) is class 1 like general_ci;
+  every other latin1 collation (`latin1_general_ci`,
+  `latin1_bin`, `latin1_danish_ci`, ...) refuses in
+  mask/values modes. Swedish folds non-ASCII letters on
+  the server (y=ü, ä=æ, d=ð), which class 1 never models:
+  non-ASCII values under it refuse unless the policy says
+  `exact`, exactly as under the other `_ci` classes. The
+  dump file itself must be UTF-8: `SET NAMES latin1`
+  (with or without COLLATE) and
+  `CHARACTER_SET_CLIENT=latin1` refuse -- dump again with
+  `--default-character-set=utf8mb4` (latin1 tables in a
+  utf8mb4 dump are fine) -- and in `--mask` mode any
+  non-binary value that is not valid UTF-8 refuses naming
+  the column, `exact` and kept columns included;
+  `--snapshot` and `--values` pass such a value through.
+  Binary columns/types keep
+  their own byte rule -- and that rule has a cost: a
+  name standing in a BLOB (or other binary type) in a
+  different encoding than the masked copy is not found,
+  in either direction. Mask or null such a column if
+  that matters. (A hex literal in a *text* column,
+  `CHARACTER SET binary` text included, is searched
+  decoded and latin1/cp1252-transcoded to UTF-8, and a
+  null/fixed text column given as `0x..` needles its
+  decoded bytes the same way.) Everything outside
+  INSERT values must be valid UTF-8: raw latin1 bytes
+  in a DEFAULT, COMMENT, ENUM member, table comment or
+  SQL comment refuse. In snapshot mode the
+  trigger/view surrounding
+  `SET character_set_client/results = latin1` (the
+  charset the object was created in) passes and is
+  remembered -- an INSERT before it is set back
+  refuses; `SET NAMES latin1` still refuses there.
+  Since v20.3 the one exemption to the UTF-8 rule
+  above is that object's own body: a CREATE
+  TRIGGER/VIEW definition (conditional fragment or
+  plain statement) in snapshot mode while
+  `character_set_client` is latin1 may carry raw
+  latin1 bytes (an accented string, 0xE9) -- it is
+  named and skipped, nothing of the body is
+  emitted. No surrounding SET, results-only
+  latin1, a CREATE TABLE, or any other statement
+  or fragment with raw latin1 still refuses.
+  Table and database
   default collations are inherited by columns that declare
   none. Anything else, and non-printable/non-ASCII values under
   `_ci` (e.g. a trailing tab), refuses, naming the column,
@@ -454,7 +531,8 @@ escaped backtick):
   check-ok. Nested/sub-path JSON policy refuses.
 - Closed by default in mask/values mode: triggers, views,
   routines, events, `DELIMITER`, generated columns, body literals
-  on masked columns (DEFAULT/ENUM in CREATE TABLE; kept-column
+  on masked columns (ENUM members and any DEFAULT other than
+  DEFAULT NULL / DEFAULT '' in CREATE TABLE; kept-column
   and COMMENT literals pass, leak search still applies),
   GTID_PURGED (re-dump with `--set-gtid-purged=OFF`),
   `ON DUPLICATE KEY UPDATE`, unknown/redefined tables and columns,

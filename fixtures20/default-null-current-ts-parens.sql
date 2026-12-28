@@ -1,0 +1,3 @@
+USE `synthetic`;
+CREATE TABLE `t` (`c` timestamp DEFAULT CURRENT_TIMESTAMP()) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+INSERT INTO `t` VALUES ('2020-01-01 00:00:00');

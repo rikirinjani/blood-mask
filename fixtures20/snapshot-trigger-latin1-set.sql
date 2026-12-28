@@ -1,0 +1,16 @@
+USE `synthetic`;
+CREATE TABLE `t` (`c` varchar(50) COLLATE utf8mb4_general_ci DEFAULT '') ENGINE=InnoDB;
+INSERT INTO `t` VALUES ('Anna Example');
+/*!50003 SET @SAVED_CS_CLIENT=@@CHARACTER_SET_CLIENT */;
+/*!50003 SET @SAVED_CS_RESULTS=@@CHARACTER_SET_RESULTS */;
+/*!50003 SET @SAVED_COL_CONNECTION=@@COLLATION_CONNECTION */;
+/*!50003 SET character_set_client  = latin1 */;
+/*!50003 SET character_set_results = latin1 */;
+/*!50003 SET collation_connection  = latin1_swedish_ci */;
+DELIMITER ;;
+/*!50003 CREATE*/ /*!50017 DEFINER=`root`@`localhost`*/ /*!50003 TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW SET @x=1 */;;
+DELIMITER ;
+/*!50003 SET character_set_client  = @SAVED_CS_CLIENT */;
+/*!50003 SET character_set_results = @SAVED_CS_RESULTS */;
+/*!50003 SET collation_connection  = @SAVED_COL_CONNECTION */;
+INSERT INTO `t` VALUES ('Beth Example');
